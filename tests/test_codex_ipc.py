@@ -1,14 +1,16 @@
-"""Independent regression checks; no real named pipe or model calls."""
+"""Independent checks; only self-created test pipes, no desktop/model calls."""
 
 import copy
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import sys
 import types
 import unittest
+import uuid
 from unittest import mock
 
 
@@ -76,9 +78,9 @@ def snapshot(*turns, revision=1, runtime="idle"):
     }
 
 
-def broadcast(change, tid=TID):
+def broadcast(change, tid=TID, version=11):
     return {
-        "type": "broadcast", "method": "thread-stream-state-changed", "version": 11,
+        "type": "broadcast", "method": "thread-stream-state-changed", "version": version,
         "sourceClientId": FIXTURE_OWNER,
         "params": {"conversationId": tid, "hostId": "local", "change": change},
     }
@@ -201,6 +203,175 @@ class StateMergeTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.client._handle_frame(wrong)
         self.assertNotIn(TID, self.client.states)
+        self.assertNotIn(TID, self.client.revisions)
+
+
+class ProtocolCompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        path = mock.patch.object(sys, "path", [str(SOURCE.parent), *sys.path])
+        path.start()
+        self.addCleanup(path.stop)
+
+    def ready_snapshot(self, revision=10):
+        change = snapshot(turn("old-turn", "old-message"), revision=revision)
+        change["conversationState"]["cwd"] = "C:\\fixture-project"
+        return change
+
+    def client_with_reads(self, batches):
+        client = ipc.CodexIpc()
+        client.owners[TID] = {"id": FIXTURE_OWNER, "supportsUntrustedAppInput": True}
+        client._write = mock.Mock()
+        client._read_frames = mock.Mock(side_effect=batches)
+        return client
+
+    def test_v13_follow_merges_snapshot_and_patches_before_returning_state(self):
+        change = snapshot(turn(status="inProgress", text=None), revision=10, runtime="active")
+        path = ["turnHistory", "history", "entitiesByKey", "tail:0:" + TURN]
+        patches = {"type": "patches", "baseRevision": 10, "revision": 11, "patches": [
+            {"op": "replace", "path": path + ["status"], "value": "completed"},
+            {"op": "add", "path": path + ["items", 0], "value": {
+                "type": "agentMessage", "id": "v13-answer", "phase": "final_answer",
+                "text": "v13 patched answer"}},
+            {"op": "replace", "path": ["threadRuntimeStatus", "type"], "value": "idle"},
+        ]}
+        client = self.client_with_reads([[broadcast(change, version=13), broadcast(patches, version=13)]])
+        merged = client.follow(TID)
+        self.assertEqual(client.revisions[TID], 11)
+        self.assertEqual(merged["conversationState"]["threadRuntimeStatus"]["type"], "idle")
+        self.assertEqual(ipc._extract_turn_text(merged, CUID), "v13 patched answer")
+        self.assertEqual(client._write.call_args.args[0]["method"], "thread-stream-following-changed")
+        client._read_frames.assert_called_once()
+
+    def test_v13_follow_ignores_wrong_owner_and_host_before_trusted_state(self):
+        wrong_owner = broadcast(snapshot(turn(text="wrong owner")), version=13)
+        wrong_owner["sourceClientId"] = "other-fixture-owner"
+        wrong_host = broadcast(snapshot(turn(text="wrong host")), version=13)
+        wrong_host["params"]["hostId"] = "other-fixture-host"
+        trusted = broadcast(snapshot(turn(text="trusted answer"), revision=12), version=13)
+        client = self.client_with_reads([[wrong_owner], [wrong_host], [trusted]])
+        result = client.follow(TID)
+        self.assertEqual(ipc._extract_turn_text(result, CUID), "trusted answer")
+        self.assertEqual(client.revisions[TID], 12)
+        self.assertEqual(client._read_frames.call_count, 3)
+
+    def delivery_client(self, follow_batches, native_error=None):
+        """Keep follow/request/state parsing real; replace only the pipe transport."""
+        client = ipc.CodexIpc()
+        client.connect = mock.Mock(return_value="fixture-helper")
+        reads, writes, events = [], [], []
+        follows = iter(follow_batches)
+
+        def write(frame):
+            writes.append(copy.deepcopy(frame))
+            method = frame["method"]
+            events.append(method)
+            if method == "thread-owner-discovery":
+                reads.append([{"type": "response", "requestId": frame["requestId"],
+                              "resultType": "success", "handledByClientId": FIXTURE_OWNER,
+                              "result": {"supportsUntrustedAppInput": True}}])
+            elif method == "thread-stream-following-changed":
+                reads.append(copy.deepcopy(next(follows)))
+            elif method == "thread-follower-start-turn":
+                reads.append(native_error if native_error is not None else [{
+                    "type": "response", "requestId": frame["requestId"],
+                    "resultType": "success", "handledByClientId": FIXTURE_OWNER,
+                    "result": {"result": {"turn": {"id": "fixture-new-turn"},
+                                           "admissionOutcome": "started"}}}])
+            else:
+                self.fail("unexpected native method: " + method)
+
+        def read_frames(timeout):
+            self.assertTrue(reads, "unexpected extra pipe read")
+            batch = reads.pop(0)
+            if isinstance(batch, Exception):
+                raise batch
+            return batch
+
+        client._write = mock.Mock(side_effect=write)
+        client._read_frames = mock.Mock(side_effect=read_frames)
+        return client, writes, events
+
+    def invoke_delivery(self, client, events):
+        import send
+        local = {"device_id": "fixture-pc", "a2a": {"message_delivery": True}}
+        peer = {"software": "codex", "device_id": "fixture-pc", "conversation_id": TID}
+        payload = {"message": "  fixture business message\r\n  ", "source": "minis",
+                   "source_conversation": "FixtureMinis"}
+        permit = {"ticket": "fixture-opaque-ticket", "task_id": "fixture-task", "action": "task"}
+        text = json.dumps(payload, ensure_ascii=False)
+        message_id = "00000000-0000-4000-8000-000000000013"
+
+        def consume(*args):
+            self.assertEqual(args, (local, permit, peer, message_id, text))
+            events.append("consume-permit")
+            return {"allowed": True, "allow_busy": False, "action": "task"}
+
+        with mock.patch.dict(sys.modules, {"codex_ipc": ipc}), \
+             mock.patch.object(ipc, "CodexIpc", return_value=client), \
+             mock.patch("delivery_ticket.consume_local", side_effect=consume) as permission:
+            self.permission = permission
+            return send.codex_invoke(local, peer, "send", text, message_id, "A2A", 5, permit=permit)
+
+    @staticmethod
+    def native_writes(writes):
+        return [frame for frame in writes if frame["method"].startswith("thread-follower-")]
+
+    def test_v13_message_consumes_once_and_submits_once_with_native_receipt(self):
+        frames = [broadcast(self.ready_snapshot(), version=13)]
+        client, writes, events = self.delivery_client([frames, frames])
+        result = self.invoke_delivery(client, events)
+        from message_delivery import native_receipt
+        self.assertEqual(native_receipt({"software": "codex"}, result), {
+            "state": "accepted", "stage": "native_host", "native_id": "fixture-new-turn"})
+        self.permission.assert_called_once()
+        self.assertEqual(events, ["thread-owner-discovery", "thread-stream-following-changed",
+                                  "consume-permit", "thread-stream-following-changed",
+                                  "thread-follower-start-turn"])
+        self.assertEqual(len(self.native_writes(writes)), 1)
+        output = writes[-1]["params"]["turnStart"]["context"]["responseItems"][1]["output"][0]["text"]
+        self.assertEqual(json.loads(json.loads(output)["text"]), {
+            "message": "  fixture business message\r\n  ", "source": "minis",
+            "source_conversation": "FixtureMinis"})
+
+    def test_unknown_version_before_permission_clears_state_and_never_submits(self):
+        frames = [broadcast(self.ready_snapshot(), version=13),
+                  broadcast(self.ready_snapshot(revision=11), version=99)]
+        client, writes, events = self.delivery_client([frames])
+        from workbuddy import BridgeError
+        with self.assertRaises(BridgeError) as caught:
+            self.invoke_delivery(client, events)
+        self.assertEqual(caught.exception.state, "not_sent")
+        self.permission.assert_not_called()
+        self.assertNotIn(TID, client.states)
+        self.assertNotIn(TID, client.revisions)
+        self.assertFalse(self.native_writes(writes))
+        self.assertEqual(events.count("thread-stream-following-changed"), 1)
+
+    def test_unknown_version_at_final_follow_never_reuses_earlier_state_or_retries(self):
+        trusted = [broadcast(self.ready_snapshot(), version=13)]
+        changed = [broadcast(self.ready_snapshot(revision=11), version=13),
+                   broadcast(self.ready_snapshot(revision=12), version=99)]
+        client, writes, events = self.delivery_client([trusted, changed])
+        from workbuddy import BridgeError
+        with self.assertRaises(BridgeError) as caught:
+            self.invoke_delivery(client, events)
+        self.assertEqual(caught.exception.state, "not_sent")
+        self.permission.assert_called_once()
+        self.assertNotIn(TID, client.states)
+        self.assertNotIn(TID, client.revisions)
+        self.assertFalse(self.native_writes(writes))
+        self.assertEqual(events.count("thread-stream-following-changed"), 2)
+
+    def test_v13_native_reply_timeout_stays_uncertain_without_retry(self):
+        frames = [broadcast(self.ready_snapshot(), version=13)]
+        client, writes, events = self.delivery_client([frames, frames], TimeoutError("lost fixture reply"))
+        from workbuddy import BridgeError
+        with self.assertRaises(BridgeError) as caught:
+            self.invoke_delivery(client, events)
+        self.assertEqual(caught.exception.state, "uncertain")
+        self.permission.assert_called_once()
+        self.assertEqual(len(self.native_writes(writes)), 1)
+        self.assertEqual(events.count("thread-stream-following-changed"), 2)
 
 
 class TransportTests(unittest.TestCase):
@@ -533,6 +704,51 @@ class CommandLineTests(unittest.TestCase):
         client.start_turn.assert_not_called()
         client.wait_for_turn.assert_not_called()
         client.close.assert_called_once()
+
+
+class PipeServerPathTests(unittest.TestCase):
+    def test_disconnected_or_invalid_pipe_is_unknown(self):
+        client = ipc.CodexIpc()
+        self.assertIsNone(client.server_executable())
+        client.handle = -1
+        self.assertIsNone(client.server_executable())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows pipe query")
+    def test_client_handle_identifies_only_its_own_test_pipe_server(self):
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateNamedPipeW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                          wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                                          wintypes.DWORD, wintypes.LPVOID)
+        kernel.CreateNamedPipeW.restype = wintypes.HANDLE
+        kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                      wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        name = r"\\.\pipe\ai-collaboration-path-test-" + uuid.uuid4().hex
+        invalid = wintypes.HANDLE(-1).value
+        server = kernel.CreateNamedPipeW(name, 3, 0, 1, 4096, 4096, 0, None)
+        self.assertNotEqual(server, invalid)
+        client_handle = None
+        try:
+            client_handle = kernel.CreateFileW(name, 0xC0000000, 0, None, 3, 0, None)
+            self.assertNotEqual(client_handle, invalid)
+            client = ipc.CodexIpc()
+            client.handle = client_handle
+            observed = client.server_executable()
+            kernel.GetModuleFileNameW.argtypes = (wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD)
+            expected = ctypes.create_unicode_buffer(32768)
+            self.assertTrue(kernel.GetModuleFileNameW(None, expected, len(expected)))
+            self.assertIsNotNone(observed)
+            # Image APIs may spell a junction/alias differently. Verify the
+            # same underlying executable rather than its display spelling.
+            self.assertTrue(os.path.samefile(observed, expected.value))
+        finally:
+            if client_handle not in (None, invalid):
+                kernel.CloseHandle(client_handle)
+            kernel.CloseHandle(server)
 
 
 if __name__ == "__main__":

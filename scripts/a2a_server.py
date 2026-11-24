@@ -1,9 +1,10 @@
-"""Official A2A v1 text endpoints for the registered desktop chats."""
+"""Official A2A endpoints for legacy partners and authenticated native chats."""
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -36,7 +37,10 @@ from device_queue import DeviceQueue
 from a2a_runtime import TemporaryTaskStore, cleanup_once, cleanup_loop, configure_logging
 from send import load_config
 from workbuddy import BridgeError
-from message_delivery import MODE, SKILL_ID, business_payload, encode_payload, request_hash, native_receipt
+from message_delivery import (DELIVERY_TIMING_SKILL_ID, MODE, SKILL_ID, business_payload, encode_payload,
+                              native_receipt, request_hash, validate_delivery)
+from chat_address import (enabled as native_enabled, from_address, peer_from_ref,
+                          NATIVE_PATH, NATIVE_SKILL_ID, ORIGIN_HEADER)
 
 log = logging.getLogger("ai_collaboration")
 request_caller = ContextVar("request_caller", default="local")
@@ -77,10 +81,13 @@ class BearerAccess:
             return await self.app(scope, receive, send)
         headers = dict(scope["headers"])
         path = scope["path"]
+        origin_key = ORIGIN_HEADER.lower().encode("ascii")
+        if sum(key == origin_key for key, _ in scope["headers"]) > 1:
+            return await JSONResponse({"error": "ambiguous_origin"}, 403)(scope, receive, send)
         if self.bridge and path == "/collaboration/consume":
             host = headers.get(b"host", b"").split(b":")[0]
             if (scope.get("client") and scope["client"][0] in {"127.0.0.1", "::1"} and
-                    host == b"127.0.0.1" and not any(k in headers for k in (b"forwarded", b"x-forwarded-for", b"x-forwarded-host"))):
+                    host == b"127.0.0.1" and not any(k == b"forwarded" or k.startswith(b"x-forwarded-") for k in headers)):
                 return await self.forward(scope, receive, send)
             return await JSONResponse({"error": "loopback_required"}, 403)(scope, receive, send)
         presented = headers.get(b"authorization", b"").decode("latin1")
@@ -101,13 +108,20 @@ class BearerAccess:
                     and not name.startswith(("device:", "chat:", "origin:")) and direct_loopback)
                 scope["bridge_principal"] = name
                 caller, card_caller = name, name
-                if self.bridge and (path.startswith("/agents/") or path == "/collaboration/reply" or path.startswith("/collaboration/receipts/")):
+                owner_path = (path.startswith("/agents/") or path == NATIVE_PATH
+                              or path.startswith(NATIVE_PATH + "/") or path == "/collaboration/reply"
+                              or path.startswith("/collaboration/receipts/"))
+                source_path = (owner_path or path in {"/collaboration/chats/find", "/collaboration/capabilities", "/collaboration/interfaces"}
+                               or path.startswith("/devices/") and path.endswith(("/reply", "/notification")))
+                if self.bridge and (source_path or origin_key in headers):
                     from managed_bridge import owner_of
-                    peer = self.bridge.source(name)
+                    origin = headers[origin_key].decode("latin1") if origin_key in headers else None
+                    peer = self.bridge.source(name, origin, direct_loopback=bool(direct_loopback))
                     if peer is None:
                         return await JSONResponse({"error": "unbound_chat"}, 403)(scope, receive, send)
                     scope["collaboration_source"] = peer
-                    caller = owner_of(peer)
+                    if owner_path:
+                        caller = owner_of(peer)
                     if peer["device_id"] == self.bridge.local["device_id"]:
                         card_caller = "local"
                 scope["a2a_caller"] = caller
@@ -125,13 +139,16 @@ class BearerAccess:
         if scope.get("method") != "POST":
             return await self.app(scope, receive, send)
         chunks, size = [], 0
+        max_body = (1024 * 1024 if scope["path"].startswith("/devices/")
+                    and scope["path"].endswith("/control/result")
+                    else self.limits.max_text_bytes*8 + 16384)
         while True:
             event = await receive()
             if event["type"] == "http.disconnect":
                 return
             chunk = event.get("body", b"")
             size += len(chunk)
-            if size > self.limits.max_text_bytes*8 + 16384:
+            if size > max_body:
                 return await JSONResponse({"error": "request_too_large"}, 413)(scope, receive, send)
             chunks.append(chunk)
             if not event.get("more_body", False):
@@ -151,25 +168,32 @@ class BearerAccess:
 async def native_deliver(root, local, alias, text, message_id, wait_idle, *, permit=None):
     from host_adapters import deliver_local
     _, peers = load_config(root)
-    peer = peers[alias.casefold()]
+    peer = (peer_from_ref(from_address(alias)) if native_enabled(local) and alias.startswith("chat://")
+            else peers[alias.casefold()])
     return await deliver_local(root, local, peers, peer, text, message_id, source="A2A", wait_idle=wait_idle, permit=permit)
 
 
 class DesktopExecutor(AgentExecutor):
-    def __init__(self, root, local, alias, peer, mailbox, instance, deliver, bridge=None):
+    def __init__(self, root, local, alias, peer, mailbox, instance, deliver, bridge=None, *, native_messages=False):
         self.root, self.local, self.alias, self.peer = root, local, alias, peer
         self.mailbox, self.instance, self.deliver = mailbox, instance, deliver
         self.bridge = bridge
+        self.native_messages = native_messages
         self.message_deliver = None
 
     async def execute_message(self, context, event_queue, text):
         from access_policy import chat_ref
         from managed_bridge import owner_of
-        if not self.local["a2a"].get("message_delivery") or not self.bridge:
+        if not (self.local["a2a"].get("message_delivery") or native_enabled(self.local)) or not self.bridge:
             raise InvalidParamsError("请先启用已核验的消息收件能力")
         source = context.call_context.state.get("origin_peer")
         from google.protobuf.json_format import MessageToDict
         metadata = MessageToDict(context.message.metadata)
+        requested_create = metadata.get("collaboration_create")
+        if requested_create is not None and type(requested_create) is not bool:
+            raise InvalidParamsError("新建聊天标记须为显式布尔值")
+        if (requested_create is True) != (self.peer.get("create_chat") is True):
+            raise InvalidParamsError("新建聊天须通过支持该操作的原生v2入口显式请求")
         claimed = metadata.get("collaboration_origin")
         if context.current_task:
             raise InvalidParamsError("普通消息须使用独立投递")
@@ -186,13 +210,26 @@ class DesktopExecutor(AgentExecutor):
         if requested_wait is not None and (type(requested_wait) not in (int, float) or
                 not 1 <= requested_wait <= 600 or int(requested_wait) != requested_wait):
             raise InvalidParamsError("等待空闲秒数无效")
+        requested_delivery = metadata.get("collaboration_delivery")
+        existing_native = self.native_messages and requested_create is not True
+        if requested_delivery is not None and not existing_native:
+            raise InvalidParamsError("只有发往已有原聊天的消息可选择投递方式")
+        try:
+            validate_delivery(requested_delivery, requested_wait)
+        except BridgeError as error:
+            raise InvalidParamsError(str(error)) from error
+        delivery = None
+        if existing_native:
+            delivery = requested_delivery or ("wait" if requested_wait is not None else "insert")
         task = new_task_from_user_message(context.message)
         try:
             record, fresh = self.mailbox.claim_message(
                 task.id, self.alias, self.peer["conversation_id"], owner_of(source),
                 context.message.message_id, self.instance,
                 source_ref=chat_ref(source), target_ref=chat_ref(self.peer),
-                request_hash=request_hash(self.peer, text),
+                request_hash=request_hash(self.peer, text, delivery=requested_delivery,
+                                          wait_idle=int(requested_wait or 0)),
+                operation="create_chat" if self.peer.get("create_chat") is True else "deliver",
             )
         except BridgeError as error:
             raise InvalidParamsError(str(error)) from error
@@ -211,7 +248,7 @@ class DesktopExecutor(AgentExecutor):
             if self.peer.get("transport") == "a2a" or self.peer["software"] == "a2a":
                 await self.exchange_message_external(task, updater, source, record, text)
                 return
-            result = await self.message_deliver(source, self.peer, text, task.id, wait_idle)
+            result = await self.message_deliver(source, self.peer, text, task.id, wait_idle, delivery=delivery)
             receipt = native_receipt(self.peer, result)
         except asyncio.CancelledError:
             self.mailbox.record_delivery(task.id, {"state": "uncertain", "stage": "relay"})
@@ -290,10 +327,15 @@ class DesktopExecutor(AgentExecutor):
         if any(len(value) > 128 for value in [context.message.message_id, context.message.context_id, context.message.task_id]):
             raise InvalidParamsError("消息或任务编号过长")
         from google.protobuf.json_format import MessageToDict
-        if MessageToDict(context.message.metadata).get("collaboration_mode") == MODE:
+        metadata = MessageToDict(context.message.metadata)
+        if metadata.get("collaboration_create") is not None and type(metadata["collaboration_create"]) is not bool:
+            raise InvalidParamsError("新建聊天标记须为显式布尔值")
+        if metadata.get("collaboration_create") is True and self.peer.get("create_chat") is not True:
+            raise InvalidParamsError("旧固定聊天入口不支持新建聊天，请使用原生v2入口")
+        if metadata.get("collaboration_mode") == MODE:
             await self.execute_message(context, event_queue, text)
             return
-        if self.local["a2a"].get("message_delivery"):
+        if self.local["a2a"].get("message_delivery") or native_enabled(self.local):
             raise InvalidParamsError("此原聊天接口已启用普通消息，请更新发信程序")
         if context.current_task:
             raise InvalidParamsError("原任务仍在处理，请查询该任务，勿重复发起")
@@ -407,7 +449,60 @@ class DesktopHandler(DefaultRequestHandler):
         raise TaskNotCancelableError("桌面工作已交给原聊天，当前入口不支持取消；可以继续查询回件")
 
 
-def agent_card(alias, base_url, message_delivery=False):
+class NativeExecutor(AgentExecutor):
+    """One protocol endpoint, with an immutable per-request target delegate."""
+    def __init__(self, policy, delegate, capabilities=None):
+        self.policy, self.delegate, self.capabilities = policy, delegate, capabilities
+
+    async def execute(self, context, event_queue):
+        from google.protobuf.json_format import MessageToDict
+        metadata = MessageToDict(context.message.metadata)
+        ref = metadata.get("collaboration_target")
+        if (metadata.get("collaboration_mode") != MODE or not isinstance(ref, dict)
+                or set(ref) != {"device_id", "software", "conversation_id"}):
+            raise InvalidParamsError("原生消息需要完整的接收聊天地址")
+        try:
+            peer = peer_from_ref(ref)
+        except (TypeError, ValueError, BridgeError) as error:
+            raise InvalidParamsError("接收聊天地址无效") from error
+        if not self.policy.native_ready(peer):
+            raise InvalidParamsError("接收设备未配对或尚无可信原生适配器")
+        create = metadata.get("collaboration_create")
+        if create is not None and type(create) is not bool:
+            raise InvalidParamsError("新建聊天标记须为显式布尔值")
+        if create is True:
+            try:
+                if str(uuid.UUID(peer["conversation_id"])) != peer["conversation_id"]:
+                    raise ValueError("noncanonical new chat id")
+                capabilities = self.capabilities(peer) if self.capabilities is not None else {}
+                if inspect.isawaitable(capabilities):
+                    capabilities = await capabilities
+                if not isinstance(capabilities, dict) or capabilities.get("create_chat_supported") is not True:
+                    raise BridgeError("该设备软件尚未接入新建聊天及返回可续接地址的能力")
+            except (ValueError, TypeError, BridgeError) as error:
+                raise InvalidParamsError("无法新建目标聊天：" + str(error)) from error
+            peer["create_chat"] = True
+        # Never mutate a shared executor's peer while concurrent requests run.
+        await self.delegate(peer).execute(context, event_queue)
+
+    async def cancel(self, context, event_queue):
+        raise TaskNotCancelableError("无法取消已进入原聊天的工作")
+
+
+def agent_card(alias, base_url, message_delivery=False, native=False):
+    skills = [AgentSkill(
+        id=SKILL_ID if message_delivery else "conversation", name="原聊天协作", description="向原聊天发送消息，接收程序自动确认。" if message_delivery else "向原聊天派题、询问或交换结果。",
+        tags=["chat"], input_modes=["text/plain"], output_modes=["text/plain"],
+    )]
+    if native:
+        skills.append(AgentSkill(
+            id=NATIVE_SKILL_ID, name="完整原聊天地址", description="使用已认证的设备来源和完整地址投递原生消息。",
+            tags=["chat"], input_modes=["text/plain"], output_modes=["text/plain"],
+        ))
+        skills.append(AgentSkill(
+            id=DELIVERY_TIMING_SKILL_ID, name="原聊天投递方式", description="普通消息可选择追加当前轮或等当前轮结束。",
+            tags=["chat"], input_modes=["text/plain"], output_modes=["text/plain"],
+        ))
     return AgentCard(
         name=alias, description=("向已配对的 " + alias + " 原聊天投递消息，协议状态表示收件确认。" if message_delivery else "联系已配对的 " + alias + " 原聊天，文本结果通过本任务返回。"),
         version="1.0.0", default_input_modes=["text/plain"], default_output_modes=["text/plain"],
@@ -415,10 +510,7 @@ def agent_card(alias, base_url, message_delivery=False):
         supported_interfaces=[AgentInterface(
             protocol_binding="JSONRPC", url=base_url + "/", protocol_version="1.0",
         )],
-        skills=[AgentSkill(
-            id=SKILL_ID if message_delivery else "conversation", name="原聊天协作", description="向原聊天发送消息，接收程序自动确认。" if message_delivery else "向原聊天派题、询问或交换结果。",
-            tags=["chat"], input_modes=["text/plain"], output_modes=["text/plain"],
-        )],
+        skills=skills,
         security_schemes={"bearer": SecurityScheme(
             http_auth_security_scheme=HTTPAuthSecurityScheme(scheme="bearer"),
         )},
@@ -439,7 +531,8 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
             raise ValueError("配对设备编号无效")
         tokens["device:" + device_id] = token
     managed = config.get("managed_ui") is True
-    messages = config.get("message_delivery") is True
+    native_protocol = native_enabled(local)
+    messages = config.get("message_delivery") is True or native_protocol
     if managed or messages:
         tokens.update({"chat:" + alias: token for alias, token in config.get("chat_tokens", {}).items()})
     if not tokens or any(not isinstance(v, str) or len(v) < 32 for v in tokens.values()) or len(set(tokens.values())) != len(tokens):
@@ -470,23 +563,47 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     bridge = ManagedBridge(root, local, peers, policy, mailbox, instance) if managed or messages else None
     stores, routes, handlers = {}, [], []
     resumed_tasks, result_dispatches = set(), {}
-    delivery_locks = {(p["device_id"], p["software"], p["conversation_id"]): asyncio.Lock()
-                      for p in peers.values() if p["device_id"] == local["device_id"]
-                      and p.get("transport") != "a2a" and p["software"] != "a2a"}
-    delivery_users = dict.fromkeys(delivery_locks, 0)
+    delivery_locks, delivery_users = {}, {}
 
-    async def deliver_message(source, target, text, task_id, wait_idle):
+    def task_store(row):
+        if native_protocol and row["agent"].startswith("chat://"):
+            return stores.get(NATIVE_PATH)
+        return stores.get(row["agent"])
+
+    def peer_for_ref(ref):
+        from access_policy import chat_ref
+        try:
+            ref = chat_ref(ref)
+        except (TypeError, ValueError):
+            return None
+        matches = []
+        for p in peers.values():
+            try:
+                if chat_ref(p) == ref:
+                    matches.append(p)
+            except (TypeError, ValueError):
+                continue
+        if len(matches) == 1:
+            return matches[0]
+        if native_protocol:
+            try:
+                peer = peer_from_ref(ref)
+                return peer if policy.native_ready(peer) else None
+            except (TypeError, ValueError, BridgeError):
+                pass
+        return None
+
+    async def deliver_message(source, target, text, task_id, wait_idle, *, delivery=None):
         if target["device_id"] != local["device_id"]:
-            return await submit_message(source, target, text, task_id, wait_idle)
+            return await submit_message(source, target, text, task_id, wait_idle, delivery=delivery)
         key = (target["device_id"], target["software"], target["conversation_id"])
-        lock = delivery_locks.get(key)
-        if lock is None:
-            raise BridgeError("目标没有已登记的原聊天主动收件入口")
+        # Active delivery windows, not a registry or a conversation quota.
+        lock = delivery_locks.setdefault(key, asyncio.Lock())
         started = time.monotonic()
-        queued = delivery_users[key] > 0
+        queued = delivery_users.get(key, 0) > 0
         if queued and not wait_idle:
             raise BridgeError("目标正在处理另一条原生投递，未发信")
-        delivery_users[key] += 1
+        delivery_users[key] = delivery_users.get(key, 0) + 1
         acquired = False
         try:
             if queued:
@@ -502,26 +619,88 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 raise BridgeError("等待目标投递窗口超时，未发信")
             remaining = int(time_left) if queued else wait_idle
             return await submit_message(source, target, text, task_id, remaining,
-                                        force_idle=queued and remaining == 0)
+                                        force_idle=queued and remaining == 0, delivery=delivery)
         finally:
             if acquired:
                 lock.release()
             delivery_users[key] -= 1
+            if delivery_users[key] == 0:
+                delivery_users.pop(key, None)
+                delivery_locks.pop(key, None)
 
-    async def submit_message(source, target, text, task_id, wait_idle, force_idle=False):
+    async def submit_message(source, target, text, task_id, wait_idle, force_idle=False, *, delivery=None):
         if target.get("transport") == "a2a" or target["software"] == "a2a":
             raise BridgeError("标准任务服务的结果须从原请求读取，不能推定支持原聊天主动收件")
         payload = business_payload(source, text)
         record = mailbox.row(task_id)
-        if not bridge or not bridge.decision(record)["contact"]:
+        operation = "create_chat" if target.get("create_chat") is True else "deliver"
+        if not record or record["operation"] != operation:
+            raise BridgeError("投递操作与已登记消息的意图不符")
+        decision = bridge.decision(record) if bridge else None
+        if not decision or not decision["contact"]:
             raise BridgeError("实际投递前方向权限已失效")
         if target["device_id"] == local["device_id"]:
             encoded = encode_payload(payload)
-            permit = bridge.issue(task_id, target, encoded, task_id, "task",
-                                  bridge.decision(record)["busy"] and not force_idle, wait_idle)
-            return await deliver(root, local, target["alias"], encoded, task_id, wait_idle, permit=permit)
+            allow_busy = decision["busy"] and not force_idle and delivery is None
+            if delivery == "insert":
+                from host_adapters import get_adapter
+                capabilities = get_adapter(local, target["software"], peers, root).capabilities()
+                if inspect.isawaitable(capabilities):
+                    capabilities = await capabilities
+                allow_busy = capabilities.get("busy_insert_supported") is True
+            permit = bridge.issue(task_id, target, encoded, task_id, "task", allow_busy, wait_idle, operation=operation)
+            return await deliver(root, local, target["alias"], encoded, task_id,
+                                 0 if allow_busy and delivery == "insert" else wait_idle, permit=permit)
+        if delivery == "wait" and wait_idle <= 0:
+            raise BridgeError("等待当前轮的时限未配置，未投递")
         return await devices.deliver(target["device_id"], target["alias"], target["conversation_id"],
-                                     payload, task_id, config.get("delivery_timeout", 300))
+                                     payload, task_id, config.get("delivery_timeout", 300),
+                                     wait_idle=wait_idle if delivery == "wait" else 0)
+
+    if native_protocol:
+        native_url = "http://" + host + ":" + str(port) + NATIVE_PATH
+        card = agent_card("原生聊天", native_url, True, native=True)
+        native_store = TemporaryTaskStore(
+            engine, mailbox=mailbox, owner_resolver=lambda ctx: "native-v2:" + ctx.user.user_name,
+        )
+        stores[NATIVE_PATH] = native_store
+
+        def native_delegate(peer):
+            executor = DesktopExecutor(root, local, peer["alias"], peer, mailbox, instance, deliver, bridge,
+                                       native_messages=True)
+            executor.message_deliver = deliver_message
+            return executor
+
+        async def native_capabilities(peer):
+            if peer["device_id"] != local["device_id"]:
+                result = await devices.control(peer["device_id"], "capabilities", {"software": peer["software"]})
+                result = devices.network_capabilities(result)
+            else:
+                from host_adapters import get_adapter
+                result = get_adapter(local, peer["software"], peers, root).capabilities()
+                if inspect.isawaitable(result):
+                    result = await result
+            result = devices.control_response("capabilities", {"software": peer["software"]}, result, peer["device_id"])
+            if result.get("software") != peer["software"]:
+                raise BridgeError("目标设备尚未确认该软件的能力")
+            return result
+
+        native_handler = DesktopHandler(
+            agent_executor=NativeExecutor(policy, native_delegate, native_capabilities), task_store=native_store,
+            agent_card=card, validate_input_modes=True,
+        )
+        handlers.append(native_handler)
+
+        async def choose_native_card(default_card):
+            if public_base and request_caller.get() != "local":
+                return agent_card("原生聊天", public_base + NATIVE_PATH, True, native=True)
+            return default_card
+
+        native_routes = create_agent_card_routes(card, card_modifier=choose_native_card)
+        native_routes += create_jsonrpc_routes(native_handler, "/", context_builder=CallContext(),
+                                               enable_v0_3_compat=True)
+        routes.append(Mount(NATIVE_PATH, app=Starlette(routes=native_routes)))
+
     for alias, peer in peers.items():
         from access_policy import external_a2a_ready
         external = peer.get("transport") == "a2a" or peer["software"] == "a2a"
@@ -571,8 +750,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         from access_policy import chat_ref
         from managed_bridge import owner_of
         source_ref, target_ref = json.loads(original["target_ref"]), json.loads(original["source_ref"])
-        source = next((p for p in peers.values() if chat_ref(p) == source_ref), None)
-        target = next((p for p in peers.values() if chat_ref(p) == target_ref), None)
+        source, target = peer_for_ref(source_ref), peer_for_ref(target_ref)
         if (not bridge or source is None or target is None
                 or target.get("transport") == "a2a" or target["software"] == "a2a"
                 or not bridge.policy.check(source, target)["contact"]):
@@ -627,7 +805,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 mailbox.store_external_result(row["task_id"], body)
             elif result.get("state") not in {"working", "accepted"}:
                 mailbox.record_delivery(row["task_id"], {"state": "uncertain", "stage": "relay"})
-            store = stores.get(row["agent"])
+            store = task_store(row)
             if store:
                 context = ServerCallContext(user=Caller(row["owner"]))
                 task = await store.get(row["task_id"], context)
@@ -656,7 +834,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         for row in mailbox.previous_instance(instance):
             if row.get("mode") == MODE:
                 recovered_receipt = mailbox.record_delivery(row["task_id"], {"state": "uncertain", "stage": "relay"})
-                store = stores.get(row["agent"])
+                store = task_store(row)
                 if store:
                     context = ServerCallContext(user=Caller(row["owner"]))
                     task = await store.get(row["task_id"], context)
@@ -667,7 +845,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                                              else TaskState.TASK_STATE_FAILED)
                         await store.save(task, context)
                 continue
-            store = stores.get(row["agent"])
+            store = task_store(row)
             if not store:
                 continue
             context = ServerCallContext(user=Caller(row["owner"]))
@@ -713,7 +891,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                         continue
                     ref = json.loads(row["source_ref"])
                     from access_policy import chat_ref
-                    source = next((p for p in peers.values() if chat_ref(p) == ref), None)
+                    source = peer_for_ref(ref)
                     if source:
                         task = asyncio.create_task(resume_external_result(row, peer, source))
                         resumed_tasks.add(task)
@@ -776,7 +954,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     async def health(request):
         info = {"service": "ai-collaboration-a2a"}
         if request.scope.get("a2a_caller") == "local":
-            info.update(instance=instance, agents=list(stores))
+            info.update(instance=instance, agents=list(stores), pid=os.getpid())
         return JSONResponse(info)
 
     async def public_package(request):
@@ -817,7 +995,10 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         while True:
             check = (lambda row: bridge.decision(row)["contact"]) if bridge else None
             result = await asyncio.to_thread(devices.next, device_id, can_offer=check,
-                                             message_capable=request.query_params.get("message_version") == "1")
+                                             message_capable=(request.query_params.get("message_version") == "1"
+                                                              or native_protocol and request.query_params.get("native_chat_protocol") == "2"),
+                                             wait_capable=request.query_params.get("wait_delivery") == "1",
+                                             **({"native_chat_protocol": 2} if native_protocol and request.query_params.get("native_chat_protocol") == "2" else {}))
             if result["state"] != "empty" or time.monotonic() >= until or await request.is_disconnected():
                 return JSONResponse(result, headers={"Cache-Control": "no-store"})
             await asyncio.sleep(.25)
@@ -837,7 +1018,8 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 row = mailbox.row(delivery_id)
                 if not row or not row["issued_at"] or not row["target_ref"] or json.loads(row["target_ref"])[0] != device_id:
                     return JSONResponse({"error": "delivery_not_authorized"}, 403)
-            await asyncio.to_thread(devices.ack, device_id, delivery_id, data.get("state"), data.get("scheduled_task_id"), receipt=data.get("receipt"))
+            await asyncio.to_thread(devices.ack, device_id, delivery_id, data.get("state"), data.get("scheduled_task_id"),
+                                    receipt=data.get("receipt"), authenticated_remote=bool(native_protocol and device_id != local["device_id"]))
         except (ValueError, TypeError, AttributeError, BridgeError):
             return JSONResponse({"error": "invalid_ack"}, 409)
         return JSONResponse({"state": "accepted"})
@@ -845,7 +1027,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     async def reply_device(request):
         device_id = authorized_device(request)
         if bridge and device_id is None:
-            bound = bridge.source(request.scope.get("bridge_principal", ""))
+            bound = request.scope.get("collaboration_source")
             if bound and bound["device_id"] == request.path_params["device_id"] and bound["device_id"] in device_tokens:
                 device_id = bound["device_id"]
         if not device_id:
@@ -860,9 +1042,23 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
             except BridgeError:
                 return JSONResponse({"error": "unassigned_reply"}, 403)
             sender_peer = peers.get(delivery["peer"].casefold())
+            if native_protocol and delivery.get("target_ref"):
+                sender_peer = peer_from_ref(delivery["target_ref"], alias=delivery["peer"])
+                if not policy.native_ready(sender_peer):
+                    return JSONResponse({"error": "wrong_chat"}, 403)
+            elif native_protocol and delivery["peer"].startswith("chat://"):
+                sender_peer = peer_for_ref(from_address(delivery["peer"]))
             if not sender_peer or sender_peer["device_id"] != device_id or sender_peer.get("conversation_id") != delivery["conversation_id"]:
                 return JSONResponse({"error": "wrong_chat"}, 403)
             claimed = data.get("sender")
+            if native_protocol and isinstance(claimed, dict):
+                from access_policy import chat_ref
+                claimed_peer = claimed
+                if not all(key in claimed for key in ("device_id", "software", "conversation_id")):
+                    claimed_peer = peers.get(str(claimed.get("alias", "")).casefold())
+                if claimed_peer is None or chat_ref(claimed_peer) != chat_ref(sender_peer) or claimed.get("conversation_id") != sender_peer["conversation_id"]:
+                    return JSONResponse({"error": "wrong_chat"}, 403)
+                claimed = None
             if claimed is not None and (not isinstance(claimed, dict)
                     or not isinstance(claimed.get("alias"), str)
                     or claimed["alias"].casefold() != sender_peer["alias"].casefold()
@@ -870,7 +1066,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 return JSONResponse({"error": "wrong_chat"}, 403)
             if bridge:
                 from access_policy import chat_ref
-                bound = bridge.source(request.scope.get("bridge_principal", ""))
+                bound = request.scope.get("collaboration_source")
                 if not bound or chat_ref(bound) != chat_ref(sender_peer):
                     return JSONResponse({"error": "unbound_reply"}, 403)
             await asyncio.to_thread(mailbox.submit, address, text, sender_peer, instance=instance, require_delivery=bool(bridge))
@@ -921,7 +1117,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
             return JSONResponse({"state": "accepted", "to": address})
 
         async def notification(request):
-            source = bridge.source(request.scope.get("bridge_principal", ""))
+            source = request.scope.get("collaboration_source")
             if not source or source["device_id"] != request.path_params["device_id"] or source["device_id"] not in device_tokens:
                 return JSONResponse({"error": "forbidden"}, 403)
             try:
@@ -934,10 +1130,106 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                    Route("/devices/{device_id}/notification", notification, methods=["POST"]),
                    Route("/collaboration/consume", consume, methods=["POST"]),
                    Route("/collaboration/reply", reply_local, methods=["POST"])]
+
+    if native_protocol:
+        def query_host(data, fields):
+            from access_policy import valid_native_software
+            if (not isinstance(data, dict) or set(data) - fields
+                    or not {"device_id", "software"}.issubset(data)):
+                raise ValueError()
+            device_id, software = data["device_id"], data["software"]
+            if (not isinstance(device_id, str) or not device_id
+                    or device_id != local["device_id"] and device_id not in device_tokens
+                    or not valid_native_software(software)):
+                raise ValueError()
+            return device_id, software
+
+        async def capabilities(request):
+            if request.scope.get("collaboration_source") is None:
+                return JSONResponse({"error": "unbound_chat"}, 403)
+            try:
+                device_id, software = query_host(await request.json(), {"device_id", "software"})
+                result = await native_capabilities({"device_id": device_id, "software": software})
+                return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            except (KeyError, TypeError, ValueError):
+                return JSONResponse({"error": "invalid_capabilities_query"}, 400)
+            except BridgeError:
+                return JSONResponse({"error": "native_capabilities_unavailable", "confirmed": False}, 409)
+
+        async def interfaces(request):
+            if request.scope.get("collaboration_source") is None:
+                return JSONResponse({"error": "unbound_chat"}, 403)
+            return JSONResponse({"native_chat_protocol": 2,
+                "address_format": "chat://{device_id}/{software}/{conversation_id}",
+                "source_header": ORIGIN_HEADER,
+                "paths": {"message": NATIVE_PATH, "capabilities": "/collaboration/capabilities",
+                          "find_chats": "/collaboration/chats/find", "receipt": "/collaboration/receipts/{message_id}",
+                          "interfaces": "/collaboration/interfaces"}}, headers={"Cache-Control": "no-store"})
+
+        async def find_chats(request):
+            if request.scope.get("collaboration_source") is None:
+                return JSONResponse({"error": "unbound_chat"}, 403)
+            from host_adapters import get_adapter
+            from access_policy import chat_ref
+            try:
+                data = await request.json()
+                device_id, software = query_host(data, {"device_id", "software", "query"})
+                query = data.get("query", "")
+                if (not isinstance(query, str)
+                        or len(query) > 200 or any(ord(c) < 32 for c in query)):
+                    raise ValueError()
+                if device_id == local["device_id"]:
+                    result = get_adapter(local, software, peers, root).find_chats(query)
+                    if inspect.isawaitable(result):
+                        result = await result
+                else:
+                    result = await devices.control(device_id, "find_chats", {"software": software, "query": query}, timeout=30)
+                if (not isinstance(result, dict) or not isinstance(result.get("chats"), list)
+                        or type(result.get("complete")) is not bool):
+                    raise BridgeError("原生目录没有返回可核验的聊天列表")
+                chats = []
+                for found in result["chats"]:
+                    if not isinstance(found, dict):
+                        raise BridgeError("原生目录聊天格式无效")
+                    ref = chat_ref(found)
+                    if ref[:2] != [device_id, software]:
+                        raise BridgeError("原生目录返回了其他设备或软件的聊天")
+                    item = dict(zip(("device_id", "software", "conversation_id"), ref))
+                    for field in ("title", "group"):
+                        if field in found:
+                            if not isinstance(found[field], str) or len(found[field]) > 1000:
+                                raise BridgeError("原生目录标题格式无效")
+                            item[field] = found[field]
+                    chats.append(item)
+                response = {"chats": chats, "complete": result["complete"]}
+                if isinstance(result.get("reason"), str):
+                    response["reason"] = result["reason"][:1000]
+                return JSONResponse(response, headers={"Cache-Control": "no-store"})
+            except (KeyError, TypeError, ValueError):
+                return JSONResponse({"error": "invalid_directory_query"}, 400)
+            except BridgeError as error:
+                return JSONResponse({"error": "native_directory_unavailable", "reason": str(error)}, 409)
+
+        async def control_result(request):
+            device_id = authorized_device(request)
+            if device_id is None:
+                return JSONResponse({"error": "forbidden"}, 403)
+            try:
+                data = await request.json()
+                await asyncio.to_thread(devices.control_result, device_id, data)
+            except (KeyError, TypeError, ValueError, BridgeError):
+                return JSONResponse({"error": "invalid_control_result"}, 409)
+            return JSONResponse({"state": "accepted"}, headers={"Cache-Control": "no-store"})
+
+        routes += [Route("/collaboration/chats/find", find_chats, methods=["POST"]),
+                   Route("/collaboration/capabilities", capabilities, methods=["POST"]),
+                   Route("/collaboration/interfaces", interfaces, methods=["GET"]),
+                   Route("/devices/{device_id}/control/result", control_result, methods=["POST"])]
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.handlers = handlers
     app.state.cleaner = cleaner
     app.state.policy, app.state.bridge = policy, bridge
+    app.state.delivery_locks = delivery_locks
     return BearerAccess(app, tokens, mailbox.limits, bridge=bridge, legacy_local_only=not bool(public_base))
 
 

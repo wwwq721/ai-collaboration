@@ -77,9 +77,10 @@ async def query_receipt(request, job, http=None):
     from collaboration_client import validate_central
     from message_delivery import normalize_receipt
     from result_watcher import _message_target
+    from chat_address import uses_upstream
     local, peer = request["local"], request["peer"]
     validate_central(local, peer)
-    base = (local.get("network", {}).get("base_url", "") if local.get("platform") == "minis"
+    base = (local.get("network", {}).get("base_url", "") if uses_upstream(local)
             else "http://127.0.0.1:" + str(local.get("a2a", {}).get("port", 8788)))
     url = base.rstrip("/") + "/collaboration/receipts/" + quote(job["id"], safe="")
     if http is None:
@@ -92,10 +93,15 @@ async def query_receipt(request, job, http=None):
             proxy = proxy_url(local)
             if proxy:
                 options["proxy"] = proxy
-        async with httpx.AsyncClient(headers={"Authorization": "Bearer " + request["token"]},
+        from chat_address import source_headers
+        headers = {"Authorization": "Bearer " + request["token"],
+                   **source_headers(local, job["origin"])}
+        async with httpx.AsyncClient(headers=headers,
                                      timeout=20, trust_env=False, follow_redirects=False, **options) as client:
             return await query_receipt(request, job, client)
-    response = await http.get(url, headers={"Authorization": "Bearer " + request["token"]})
+    from chat_address import source_headers
+    response = await http.get(url, headers={"Authorization": "Bearer " + request["token"],
+                                          **source_headers(local, job["origin"])})
     if response.status_code == 404:
         return {"state": "waiting", "stage": "relay"}
     response.raise_for_status()
@@ -115,12 +121,14 @@ async def exchange_message(request, client, http):
     peer, local = request["peer"], request["local"]
     validate_central(local, peer)
     _, peers = load_config(Path(request["root"]))
-    sender = sender_at(local, peers, strict=True)
+    sender = await asyncio.to_thread(sender_at, local, peers, strict=True, root=Path(request["root"]))
     from access_policy import chat_ref
     if chat_ref(sender) != chat_ref(request.get("origin") or {}):
         raise ValueError("current host identity does not match prepared sender")
     request["token"] = source_token(local, peers, request.get("origin") or {})
     http.headers["Authorization"] = "Bearer " + request["token"]
+    from chat_address import source_headers, ref_dict
+    http.headers.update(source_headers(local, sender))
     pending = PendingResults(Path(request["root"]))
     if request["mode"] == "status":
         job = pending.latest_message(request["origin"], peer)
@@ -138,13 +146,21 @@ async def exchange_message(request, client, http):
         raise ValueError("message operation is not supported")
     from message_delivery import business_payload
     business_payload(sender, request["text"])
-    job_id = pending.prepare_message(request["origin"], peer, request["message_id"], request["text"])
+    delivery_mode = request.get("delivery")
+    job_id = pending.prepare_message(request["origin"], peer, request["message_id"], request["text"],
+                                     delivery=delivery_mode, wait_idle=request.get("wait_idle", 0))
     request["job_id"] = job_id
     message = new_text_message(request["text"], role=Role.ROLE_USER)
     message.message_id = request["message_id"]
     message.metadata.update({"collaboration_mode": "message"})
+    if peer.get("native_chat") is True:
+        message.metadata.update({"collaboration_target": ref_dict(peer)})
+        if peer.get("create_chat") is True:
+            message.metadata.update({"collaboration_create": True})
     if request.get("wait_idle"):
         message.metadata.update({"collaboration_wait_idle": request["wait_idle"]})
+    if delivery_mode is not None:
+        message.metadata.update({"collaboration_delivery": delivery_mode})
     outgoing = SendMessageRequest(message=message)
     outgoing.configuration.return_immediately = True
     try:
@@ -170,7 +186,9 @@ async def exchange_message(request, client, http):
 async def exchange(request):
     peer = request["peer"]
     from delivery_ticket import managed
-    if managed(request.get("local", {})):
+    from chat_address import enabled, source_headers, uses_upstream
+    central_v2 = enabled(request.get("local", {})) and peer.get("local_a2a")
+    if managed(request.get("local", {})) or central_v2:
         from collaboration_client import validate_central, source_token
         from send import load_config
         validate_central(request["local"], peer)
@@ -181,6 +199,8 @@ async def exchange(request):
         raise ValueError("A2A 地址须为 HTTP 或 HTTPS")
     token = request["token"]
     headers = {"Authorization": "Bearer " + token} if token else {}
+    if central_v2:
+        headers.update(source_headers(request["local"], request["origin"]))
     mailbox = Mailbox(Path(request["root"]))
     key = continuity_key(peer)
     source = request["source"]
@@ -199,10 +219,17 @@ async def exchange(request):
             httpx_client=http, streaming=False, polling=True,
             supported_protocol_bindings=["JSONRPC"], accepted_output_modes=["text/plain"],
         )).create(card)
-        from message_delivery import SKILL_ID
+        from message_delivery import DELIVERY_TIMING_SKILL_ID, SKILL_ID
         capability = any(skill.id == SKILL_ID for skill in card.skills)
+        if peer.get("native_chat") is True:
+            from chat_address import NATIVE_SKILL_ID
+            if not any(skill.id == NATIVE_SKILL_ID for skill in card.skills):
+                raise ValueError("paired server needs the native chat v2 upgrade")
+        if request.get("delivery") is not None and (peer.get("native_chat") is not True
+                or not any(skill.id == DELIVERY_TIMING_SKILL_ID for skill in card.skills)):
+            raise ValueError("协作后台尚未接入可选投递方式")
         automatic = False
-        if request.get("local", {}).get("platform") == "minis":
+        if uses_upstream(request.get("local", {})):
             from collaboration_client import validate_central
             try:
                 validate_central(request["local"], {**peer, "local_a2a": True})

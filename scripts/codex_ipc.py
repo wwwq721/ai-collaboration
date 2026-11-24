@@ -24,6 +24,10 @@ except ImportError:
 
 PIPE = r"\\.\pipe\codex-ipc"
 MAX_FRAME = 64 * 1024 * 1024
+# Both verified desktop streams retain the revisioned snapshot/patch envelope
+# and canonical turn history used below. Do not guess compatibility for a new
+# version: owner/host validation and the fail-closed version check stay in place.
+STATE_STREAM_VERSIONS = frozenset({11, 13})
 
 
 class NotSentError(RuntimeError):
@@ -145,6 +149,46 @@ class CodexIpc:
             raise RuntimeError("IPC 初始化失败")
         return self.client_id
 
+    def server_executable(self):
+        """Best-effort image path of this connected pipe's server, not a guessed GUI.
+
+        Uses query-only access. Failure or a disappearing server stays unknown;
+        this observation cannot authorize a chat or affect a submitted turn.
+        """
+        if self.handle is None or sys.platform != "win32":
+            return None
+        process = None
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            identify = kernel.GetNamedPipeServerProcessId
+            identify.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG))
+            identify.restype = wintypes.BOOL
+            pid = wintypes.ULONG()
+            if not identify(wintypes.HANDLE(int(self.handle)), ctypes.byref(pid)):
+                return None
+            open_process = kernel.OpenProcess
+            open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            open_process.restype = wintypes.HANDLE
+            process = open_process(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+            if not process:
+                return None
+            query = kernel.QueryFullProcessImageNameW
+            query.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                              ctypes.POINTER(wintypes.DWORD))
+            query.restype = wintypes.BOOL
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(buffer))
+            return buffer.value if query(process, 0, buffer, ctypes.byref(size)) else None
+        except (OSError, AttributeError, TypeError, ValueError):
+            return None
+        finally:
+            if process:
+                kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+                kernel.CloseHandle.restype = wintypes.BOOL
+                kernel.CloseHandle(process)
+
     def _write(self, obj):
         win32file.WriteFile(self.handle, encode(obj))
 
@@ -184,7 +228,8 @@ class CodexIpc:
             owner = self.owners.get(thread_id, {}).get("id")
             if not owner or frame.get("sourceClientId") != owner or params.get("hostId") != "local":
                 return
-            if frame.get("version") != 11:
+            if (type(frame.get("version")) is not int
+                    or frame["version"] not in STATE_STREAM_VERSIONS):
                 self.states.pop(thread_id, None)
                 self.revisions.pop(thread_id, None)
                 raise RuntimeError("桌面状态协议版本不支持，禁止继续投递")

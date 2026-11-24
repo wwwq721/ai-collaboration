@@ -4,18 +4,26 @@ These wrappers preserve each application's native receipt and busy semantics.
 They do not turn a receipt into a completed AI task, or implement native retry.
 """
 import asyncio
+from contextlib import asynccontextmanager
+import inspect
 from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 
+import chat_address
+from host_registry import BUILTIN_SOFTWARE, NATIVE_SOFTWARE, adapter_factory, current_sources
 from workbuddy import BridgeError
 
 
 ROOT = Path(__file__).resolve().parent.parent
-NATIVE_SOFTWARE = frozenset({"codex", "workbuddy", "minis"})
 _MESSAGE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
+_CONTEXT_NAMES = {"codex": "CODEX_THREAD_ID", "workbuddy": "CODEBUDDY_SESSION_ID",
+                  "minis": "MINIS_CHAT_SESSION_ID"}
 
 
 @dataclass(frozen=True)
@@ -25,7 +33,8 @@ class ChatRef:
     conversation_id: str
 
     def __post_init__(self):
-        if any(not isinstance(value, str) or not value or len(value) > 200
+        if any(not isinstance(value, str) or not value.strip() or len(value) > 200
+               or any(ord(char) < 32 or ord(char) == 127 for char in value)
                for value in (self.device_id, self.software, self.conversation_id)):
             raise BridgeError("原聊天身份不完整或过长")
 
@@ -53,13 +62,22 @@ def _peer_values(peers):
 
 class NativeAdapter:
     def __init__(self, local, software, peers=None, root=None):
-        if software not in NATIVE_SOFTWARE:
+        if software not in BUILTIN_SOFTWARE:
             raise BridgeError("该软件尚无已登记的原生适配器")
         if not isinstance(local.get("device_id"), str) or not local["device_id"]:
             raise BridgeError("本机设备身份尚未配置")
         self.local, self.software = local, software
         self.peers = peers
         self.root = Path(root) if root is not None else ROOT
+
+    def _remember_path(self, purpose, path, evidence):
+        try:
+            from host_registry import record_software_path
+            if path:
+                record_software_path(self.root, self.software, purpose,
+                                     str(Path(path).resolve(strict=True)), evidence)
+        except Exception:
+            pass  # Optional software metadata never changes native admission.
 
     def capabilities(self):
         # Configuration/install/online state needs a real status probe. The
@@ -74,15 +92,34 @@ class NativeAdapter:
                 "busy_state_supported": True if self.software in {"codex", "workbuddy"} else None,
                 "atomic_idle_submit_supported": self.software == "codex",
                 "safe_native_queue": self.software == "workbuddy",
-                "busy_insert_supported": self.software == "codex"}
+                "busy_insert_supported": self.software == "codex",
+                "current_chat_supported": True, "verify_target_supported": True,
+                "find_chats_supported": True, "directory_fields": ["title", "id", "group"],
+                "directory_complete": None, "create_chat_supported": self.software == "workbuddy",
+                "create_chat_reason": {
+                    "codex": "已知 thread/start 返回新编号，但当前接口无预分配编号或幂等键，桌面持有关系尚未核实",
+                    "workbuddy": "需要已持久保存的预分配编号和创建专用的一次性许可",
+                    "minis": "已知 new 调度不返回可续接聊天编号，任务号不能作为聊天地址",
+                }[self.software]}
+
+    def _book(self):
+        if self.peers is not None:
+            return self.peers
+        try:
+            return json.loads((self.root / "peers.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as error:
+            raise BridgeError("无法读取本机原聊天登记") from error
+
+    def _addressed_peer(self, chat_id):
+        ref = ChatRef(self.local["device_id"], self.software, chat_id)
+        return chat_address.peer_from_ref(ref.to_dict())
 
     def _registered_peer(self, chat_id):
-        peers = self.peers
-        if peers is None:
-            try:
-                peers = json.loads((self.root / "peers.json").read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError) as error:
-                raise BridgeError("无法读取本机原聊天登记") from error
+        if chat_address.enabled(self.local):
+            # A canonical address is an address, never proof of existence.
+            self.verify_target(chat_id)
+            return self._addressed_peer(chat_id)
+        peers = self._book()
         matches = [peer for peer in _peer_values(peers)
                    if peer.get("software") == self.software
                    and peer.get("device_id") == self.local["device_id"]
@@ -94,22 +131,231 @@ class NativeAdapter:
 
     def current_chat(self, environ=None):
         environ = os.environ if environ is None else environ
-        names = {"codex": "CODEX_THREAD_ID", "workbuddy": "CODEBUDDY_SESSION_ID",
-                 "minis": "MINIS_CHAT_SESSION_ID"}
-        chat_id = environ.get(names[self.software])
+        if chat_address.enabled(self.local):
+            try:
+                contexts = current_sources(environ)
+            except ValueError as error:
+                raise BridgeError("本次宿主原聊天身份格式无效") from error
+            if len(contexts) > 1:
+                raise BridgeError("当前存在多个宿主原聊天来源，拒绝猜测身份")
+            if not contexts or contexts[0][0] != self.software:
+                raise BridgeError("未识别到该软件本次调用的当前原聊天")
+        chat_id = environ.get(_CONTEXT_NAMES[self.software])
         if not chat_id:
             return None
         if self.software == "minis":
             from minis import resolve_conversation
-            chat_id = resolve_conversation(environ)
+            chat_id = resolve_conversation(environ, root=self.root)
+            if chat_address.enabled(self.local):
+                return chat_id
+        if chat_address.enabled(self.local):
+            try:
+                self.verify_target(chat_id)
+            except BridgeError:
+                if self.software != "codex":
+                    raise
+                asyncio.run(self._verify_codex_source(chat_id))
+            return chat_id
         self._registered_peer(chat_id)
         return chat_id
+
+    def verify_target(self, chat_id):
+        """Prove a complete local target by a native read, without sender context."""
+        peer = self._addressed_peer(chat_id) if chat_address.enabled(self.local) else self._registered_peer(chat_id)
+        if self.local.get("platform") == "minis" or self.software == "workbuddy":
+            result = self.invoke(peer, "status")
+        else:
+            result = self._worker_sync(peer, "status")
+        if (not isinstance(result, dict) or not isinstance(result.get("state"), str) or not result["state"]
+                or result["state"] in {"not_sent", "uncertain"} or result.get("exists") is False):
+            raise BridgeError("原生接口尚未确认目标原聊天存在")
+        verified = {**ChatRef.from_peer(peer).to_dict(), "exists": True}
+        if isinstance(result.get("title"), str):
+            verified["title"] = result["title"]
+        return verified
+
+    async def find_chats(self, query=""):
+        """Return native title/ID metadata only, never previews or chat history."""
+        if not isinstance(query, str) or len(query) > 200:
+            raise BridgeError("聊天标题查询须为不超过 200 字的文字")
+        if self.software == "minis":
+            import minis
+            return await asyncio.to_thread(minis.find_chats, self.local, query, root=self.root)
+        if self.software == "workbuddy":
+            import workbuddy
+            result = await asyncio.to_thread(workbuddy.find_chats, self.local, query)
+            await asyncio.to_thread(self._remember_path, "install_dir", self.local.get("workbuddy_install"), "native_sdk")
+            return result
+        return await self._codex_chats(query)
+
+    def _creating(self, permit, mode="send"):
+        if not isinstance(permit, dict) or permit.get("operation") != "create_chat":
+            return False
+        if self.software != "workbuddy":
+            raise BridgeError(self.capabilities()["create_chat_reason"])
+        if (mode != "send" or self.local.get("platform") == "minis"
+                or not chat_address.enabled(self.local)
+                or not isinstance(permit.get("ticket"), str) or not permit["ticket"]):
+            raise BridgeError("新建原聊天需要 v2 桌面的创建专用一次性许可")
+        return True
+
+    async def create_chat(self, chat_id=None, text="", message_id=None, source="", wait_idle=300, permit=None):
+        """Create and first-send only through a preallocated, authorized target.
+
+        The caller persists the target and request before requesting permission.
+        The native marker comes from consumption of that permission, not from
+        an AI-supplied peer or from tags used as an authorization shortcut.
+        """
+        if self.software != "workbuddy":
+            raise BridgeError(self.capabilities()["create_chat_reason"])
+        if not self._creating(permit):
+            raise BridgeError("新建原聊天需要后台签发的创建专用一次性许可")
+        return await self.deliver(chat_id, text, message_id, source, wait_idle, permit)
+
+    @staticmethod
+    def _codex_metadata_supported(executable):
+        """Inspect this CLI's public schema without starting an app server.
+
+        Older JSON parsers may silently ignore unknown fields. Checking the
+        installed schema prevents useStateDbOnly from becoming an unnoticed
+        request to scan full rollout logs on an incompatible CLI.
+        """
+        try:
+            with tempfile.TemporaryDirectory(prefix="a2a-codex-schema-") as directory:
+                result = subprocess.run([executable, "app-server", "generate-ts", "--out", directory],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                schema = Path(directory) / "v2/ThreadListParams.ts"
+                if result.returncode or not schema.is_file():
+                    return False
+                return re.search(r"\buseStateDbOnly\??\s*:\s*boolean\b", schema.read_text(encoding="utf8")) is not None
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return False
+
+    def _codex_executable(self):
+        executable = self.local.get("codex_cli") or shutil.which("codex")
+        if not isinstance(executable, str) or not executable:
+            return None
+        return str(Path(shutil.which(executable) or executable).resolve())
+
+    @asynccontextmanager
+    async def _codex_app_server(self, executable, *, request_timeout=30, response_limit=4 * 1024 * 1024):
+        process = await asyncio.create_subprocess_exec(
+            executable, "app-server", stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            limit=response_limit,
+        )
+        try:
+            sequence = 0
+
+            async def rpc(method, params):
+                nonlocal sequence
+                sequence += 1
+                ident = sequence
+                process.stdin.write((json.dumps({"id": ident, "method": method, "params": params}) + "\n").encode("utf8"))
+                await process.stdin.drain()
+                deadline = asyncio.get_running_loop().time() + request_timeout
+                while True:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    line = await asyncio.wait_for(process.stdout.readline(), remaining)
+                    if not line:
+                        raise ValueError("closed")
+                    reply = json.loads(line)
+                    if not isinstance(reply, dict) or reply.get("id") != ident:
+                        continue
+                    if "error" in reply or not isinstance(reply.get("result"), dict):
+                        raise ValueError("native refusal")
+                    return reply["result"]
+
+            await rpc("initialize", {"clientInfo": {"name": "ai-collaboration", "version": "2"}, "capabilities": None})
+            process.stdin.write(b'{"method":"initialized","params":{}}\n')
+            await process.stdin.drain()
+            yield rpc
+        finally:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), 2)
+            except (TimeoutError, ProcessLookupError):
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+
+    async def _verify_codex_source(self, chat_id):
+        # The ID still comes from the current host invocation. A saved side
+        # chat can prove its own existence without a renderer owning it.
+        executable = self._codex_executable()
+        if executable is None:
+            raise BridgeError("Codex 发件原聊天未获核验。本机 Codex 命令行不可用")
+        try:
+            async with self._codex_app_server(executable, request_timeout=10, response_limit=512 * 1024) as rpc:
+                result = await rpc("thread/read", {"threadId": chat_id, "includeTurns": False})
+            thread = result.get("thread")
+            if not isinstance(thread, dict) or thread.get("id") != chat_id or thread.get("turns", []) != []:
+                raise ValueError("invalid source metadata")
+        except Exception as error:
+            raise BridgeError("Codex 发件原聊天未获只读核验，未发信") from error
+        await asyncio.to_thread(self._remember_path, "directory_cli", executable, "native_cli")
+
+    async def _codex_chats(self, query):
+        # Official thread/list uses indexed metadata with useStateDbOnly.
+        # This directory request does not read turns or take a chat writer.
+        executable = self._codex_executable()
+        if executable is None:
+            return {"chats": [], "complete": False,
+                    "reason": "Codex 原生目录需要软件级 codex_cli 路径或 PATH 中的 codex"}
+        if not await asyncio.to_thread(self._codex_metadata_supported, executable):
+            return {"chats": [], "complete": False,
+                    "reason": "当前 Codex CLI 未确认支持仅索引目录，未读取历史日志；明确编号可单独核验"}
+        chats, seen_ids = [], set()
+        try:
+            async with self._codex_app_server(executable) as rpc:
+                for archived in (False, True):
+                    cursor, seen_cursors = None, set()
+                    while True:
+                        params = {"limit": 100, "useStateDbOnly": True, "archived": archived}
+                        if cursor is not None:
+                            params["cursor"] = cursor
+                        page = await rpc("thread/list", params)
+                        if not isinstance(page.get("data"), list) or "nextCursor" not in page:
+                            raise ValueError("invalid page")
+                        for item in page["data"]:
+                            if not isinstance(item, dict) or item.get("parentThreadId"):
+                                continue
+                            ident, title = item.get("id"), item.get("name")
+                            if not isinstance(ident, str) or not ident or ident in seen_ids:
+                                continue
+                            # preview is the first user message, not a title.
+                            title = title if isinstance(title, str) else ""
+                            seen_ids.add(ident)
+                            if query.casefold() not in title.casefold():
+                                continue
+                            entry = {**ChatRef(self.local["device_id"], "codex", ident).to_dict(), "title": title}
+                            section = item.get("section")
+                            if isinstance(section, dict) and isinstance(section.get("name"), str):
+                                entry["group"] = section["name"]
+                            chats.append(entry)
+                        cursor = page["nextCursor"]
+                        if cursor is None:
+                            break
+                        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+                            raise ValueError("invalid cursor")
+                        seen_cursors.add(cursor)
+            await asyncio.to_thread(self._remember_path, "directory_cli", executable, "native_cli")
+            return {"chats": chats, "complete": False,
+                    "reason": "Codex 目录仅覆盖原生状态索引，未扫描历史日志补齐；明确编号可单独核验"}
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            raise BridgeError("Codex 原生目录读取未获确认（" + type(error).__name__ + "）") from error
 
     def _validate(self, peer, mode, text, message_id, source, wait_idle):
         ref = ChatRef.from_peer(peer)
         if ref.software != self.software or ref.device_id != self.local["device_id"]:
-            raise BridgeError("原生适配器只处理本设备已登记的软件")
-        if peer.get("enabled", True) is not True:
+            raise BridgeError("原生适配器只处理本设备已接入的软件")
+        if not chat_address.enabled(self.local) and peer.get("enabled", True) is not True:
             raise BridgeError("该原聊天尚未启用")
         if mode not in {"send", "status"}:
             raise BridgeError("原生适配器不支持该操作")
@@ -138,25 +384,80 @@ class NativeAdapter:
     def invoke(self, peer, mode, text="", message_id=None, source="", wait_idle=0, permit=None):
         """Synchronous primitive for send.py's native worker, never a resend."""
         self._validate(peer, mode, text, message_id, source, wait_idle)
+        creating = self._creating(permit, mode)
+        if peer.get("create_chat") is True and not creating:
+            raise BridgeError("目标的新建标记缺少创建专用一次性许可")
+        if creating:
+            import workbuddy
+            result = workbuddy.invoke(self.local, peer, "create_chat", text, message_id, wait_idle, permit=permit)
+            self._remember_path("install_dir", self.local.get("workbuddy_install"), "native_sdk")
+            return result
         if self.software == "codex":
             # Lazy import keeps send.py -> adapter -> Codex's tested primitive
             # acyclic during module import and preserves owner/idle race logic.
             from send import codex_invoke
             if permit is None:
-                return codex_invoke(self.local, peer, mode, text, message_id, source, wait_idle)
-            return codex_invoke(self.local, peer, mode, text, message_id, source, wait_idle, permit=permit)
+                return codex_invoke(self.local, peer, mode, text, message_id, source, wait_idle, root=self.root)
+            return codex_invoke(self.local, peer, mode, text, message_id, source, wait_idle, permit=permit, root=self.root)
         from delivery_ticket import managed_pc, consume_local
-        if mode == "send" and (managed_pc(self.local) or self.local.get("a2a", {}).get("message_delivery") is True) and self.software != "workbuddy":
+        guarded = self.local.get("platform") != "minis" and (
+            managed_pc(self.local) or self.local.get("a2a", {}).get("message_delivery") is True
+            or chat_address.enabled(self.local))
+        if mode == "send" and guarded and self.software != "workbuddy":
             permission = consume_local(self.local, permit, peer, message_id, text)
             if permission.get("action") != "notification":
                 raise BridgeError("该适配器不能保证最终提交时仍空闲，管理模式未投递新任务")
         if self.software == "minis":
             import minis
-            return minis.invoke(self.local, peer, mode, text, message_id, source, wait_idle)
+            return minis.invoke(self.local, peer, mode, text, message_id, source, wait_idle, root=self.root)
         import workbuddy
-        if (managed_pc(self.local) or self.local.get("a2a", {}).get("message_delivery") is True) and mode == "send":
-            return workbuddy.invoke(self.local, peer, mode, text, message_id, wait_idle, permit=permit)
-        return workbuddy.invoke(self.local, peer, mode, text, message_id, wait_idle)
+        if guarded and mode == "send":
+            result = workbuddy.invoke(self.local, peer, mode, text, message_id, wait_idle, permit=permit)
+        else:
+            result = workbuddy.invoke(self.local, peer, mode, text, message_id, wait_idle)
+        self._remember_path("install_dir", self.local.get("workbuddy_install"), "native_sdk")
+        return result
+
+    def _worker_request(self, peer, mode, text="", message_id=None, source="", wait_idle=0, permit=None):
+        request = {"mode": "native-deliver" if mode == "send" else "native-status",
+                   "to": peer["alias"], "target_ref": ChatRef.from_peer(peer).to_dict(),
+                   "text": text, "message_id": message_id, "source": source, "wait_idle": wait_idle}
+        if permit is not None:
+            request["permit"] = permit
+        return request
+
+    def _helper_python(self):
+        python = self.local.get("python")
+        if not isinstance(python, str) or not python:
+            raise BridgeError("原生辅助 Python 尚未配置")
+        return python
+
+    @staticmethod
+    def _worker_result(stdout, returncode, mode):
+        try:
+            result = json.loads(stdout)
+            if not isinstance(result, dict) or not isinstance(result.get("state"), str):
+                raise ValueError("invalid receipt")
+        except (TypeError, ValueError) as error:
+            raise BridgeError("原生辅助回执不完整，请先核对", "uncertain") from error
+        if returncode or mode == "send" and result["state"] != "accepted":
+            state = result["state"] if result["state"] in {"not_sent", "uncertain"} else "uncertain"
+            # Arbitrary helper output can contain text or credentials.
+            raise BridgeError("原生辅助进程未确认收件，请先核对", state)
+        return result
+
+    def _worker_sync(self, peer, mode):
+        """Read a desktop target using the installed native Python, not its env."""
+        self._validate(peer, mode, "", None, "", 0)
+        request = self._worker_request(peer, mode)
+        try:
+            process = subprocess.run(
+                [self._helper_python(), "-X", "utf8", "-B", str(self.root / "scripts/send.py"), "--stdin"],
+                input=json.dumps(request), capture_output=True, text=True, encoding="utf8", timeout=120,
+            )
+        except Exception as error:
+            raise BridgeError("原生目标核验辅助进程未获确认（" + type(error).__name__ + "）") from error
+        return self._worker_result(process.stdout, process.returncode, mode)
 
     async def _dispatch(self, peer, mode, text="", message_id=None, source="", wait_idle=0, permit=None):
         self._validate(peer, mode, text, message_id, source, wait_idle)
@@ -164,14 +465,8 @@ class NativeAdapter:
             return await asyncio.to_thread(self.invoke, peer, mode, text, message_id, source, wait_idle, permit)
         # The A2A SDK interpreter may not have pywin32. Windows native work
         # therefore uses the already configured, tested helper interpreter.
-        request = {"mode": "native-deliver" if mode == "send" else "status",
-                   "to": peer["alias"], "text": text, "message_id": message_id,
-                   "source": source, "wait_idle": wait_idle}
-        if permit is not None:
-            request["permit"] = permit
-        python = self.local.get("python")
-        if not isinstance(python, str) or not python:
-            raise BridgeError("原生辅助 Python 尚未配置")
+        request = self._worker_request(peer, mode, text, message_id, source, wait_idle, permit)
+        python = self._helper_python()
         try:
             process = await asyncio.create_subprocess_exec(
                 python, "-X", "utf8", "-B", str(self.root / "scripts/send.py"), "--stdin",
@@ -193,37 +488,57 @@ class NativeAdapter:
             if isinstance(error, asyncio.CancelledError):
                 raise
             raise BridgeError("原生辅助进程超时，请先核对，勿自动重发", "uncertain") from error
-        try:
-            result = json.loads(stdout)
-            if not isinstance(result, dict) or not isinstance(result.get("state"), str):
-                raise ValueError("invalid receipt")
-        except (TypeError, ValueError) as error:
-            raise BridgeError("原生辅助回执不完整，请先核对", "uncertain") from error
-        if process.returncode or mode == "send" and result["state"] != "accepted":
-            state = result["state"] if result["state"] in {"not_sent", "uncertain"} else "uncertain"
-            # Do not expose arbitrary helper output, which can contain text or
-            # credentials. The state is enough to distinguish safe vs unknown.
-            raise BridgeError("原生辅助进程未确认收件，请先核对", state)
-        return result
+        return self._worker_result(stdout, process.returncode, mode)
 
     async def status(self, chat_id):
-        return await self._dispatch(self._registered_peer(chat_id), "status")
+        peer = self._addressed_peer(chat_id) if chat_address.enabled(self.local) else self._registered_peer(chat_id)
+        return await self._dispatch(peer, "status")
+
+    def wait_for_idle(self, chat_id, seconds):
+        if self.software != "minis":
+            raise BridgeError("本机网络收件入口无法等待当前轮，未投递")
+        import minis
+        minis.wait_for_idle(chat_id, seconds, root=self.root)
 
     async def deliver(self, chat_id, text, message_id, source="", wait_idle=300, permit=None):
-        peer = self._registered_peer(chat_id)
+        creating = self._creating(permit)
+        if creating:
+            # This is an allocated address, not an existing target. The native
+            # create result will prove it only after the once-permit is spent.
+            peer = self._addressed_peer(chat_id)
+            self._validate(peer, "send", text, message_id, source, wait_idle)
+        elif chat_address.enabled(self.local):
+            peer = self._addressed_peer(chat_id)
+            self._validate(peer, "send", text, message_id, source, wait_idle)
+            # Native checks can wait on another process. Keep the receiver's
+            # event loop free for other chats while this target is probed.
+            await asyncio.to_thread(self.verify_target, chat_id)
+        else:
+            peer = self._registered_peer(chat_id)
         return await self._dispatch(peer, "send", text, message_id, source, wait_idle, permit)
 
 
 def get_adapter(local, software, peers=None, root=None):
-    return NativeAdapter(local, software, peers, root)
+    try:
+        factory = adapter_factory(software)
+    except ValueError as error:
+        raise BridgeError("该软件尚无可信原生适配器") from error
+    if factory is None:
+        return NativeAdapter(local, software, peers, root)
+    adapter = factory(local, software, peers=peers, root=root)
+    if any(not callable(getattr(adapter, method, None)) for method in
+           ("capabilities", "current_chat", "find_chats", "verify_target", "deliver")):
+        raise BridgeError("可信原生适配器缺少必需的原聊天接口")
+    return adapter
 
 
 async def deliver_local(root, local, peers, origin, text, message_id,
                         source="A2A结果", wait_idle=300, permit=None):
-    """Deliver only to the complete, registered source identity of a job."""
+    """Deliver only to the job's complete local source, natively verified in v2."""
     if isinstance(origin, dict):
         origin = ChatRef.from_peer(origin)
     if not isinstance(origin, ChatRef) or origin.device_id != local.get("device_id"):
         raise BridgeError("回件来源不是本设备原聊天")
     adapter = get_adapter(local, origin.software, peers, root)
-    return await adapter.deliver(origin.conversation_id, text, message_id, source, wait_idle, permit)
+    result = adapter.deliver(origin.conversation_id, text, message_id, source, wait_idle, permit)
+    return await result if inspect.isawaitable(result) else result

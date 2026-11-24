@@ -49,16 +49,6 @@ def initialize(root: Path = ROOT, device_id: str | None = None, resolver=None) -
     local_path, peers_path = root / "local.json", root / "peers.json"
     if local_path.exists() or peers_path.exists():
         raise SetupError("本机配置文件已存在；为避免覆盖或接管其他设备，未作更改。")
-    if resolver is None:
-        sys.path.insert(0, str(root / "scripts"))
-        from minis import resolve_conversation
-        resolver = resolve_conversation
-    try:
-        conversation_id = resolver()
-    except Exception as error:
-        raise SetupError("无法确认当前 Minis 原聊天身份；未创建配置文件。") from error
-    if not isinstance(conversation_id, str) or not conversation_id:
-        raise SetupError("Minis 未返回有效的当前聊天身份；未创建配置文件。")
     chosen_id = device_id or "minis-" + uuid.uuid4().hex[:12]
     if (not isinstance(chosen_id, str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", chosen_id)):
@@ -69,13 +59,19 @@ def initialize(root: Path = ROOT, device_id: str | None = None, resolver=None) -
         "platform": "minis",
         "machine_name": machine_name,
         "python": sys.executable,
-        "network": {},
+        "network": {"native_chat_protocol": 2},
         "a2a": {"host": "127.0.0.1", "port": 8788},
     }
-    peers = {"version": 1, "peers": {"Minis": {
-        "software": "minis", "device_id": chosen_id,
-        "conversation_id": conversation_id,
-    }}}
+    peers = {"version": 1, "peers": {}}
+    if resolver is not None:
+        try:
+            conversation_id = resolver()
+        except Exception as error:
+            raise SetupError("无法确认显式提供的 Minis 原聊天身份；未创建配置文件。") from error
+        if not isinstance(conversation_id, str) or not conversation_id:
+            raise SetupError("Minis 未返回有效的当前聊天身份；未创建配置文件。")
+        peers["peers"]["Minis"] = {"software": "minis", "device_id": chosen_id,
+                                    "conversation_id": conversation_id}
     # Recheck before writing so an independently created config is never replaced.
     if local_path.exists() or peers_path.exists():
         raise SetupError("本机配置文件刚刚出现；为避免覆盖，未作更改。")
@@ -149,12 +145,13 @@ def check(root: Path = ROOT) -> dict:
     config_ready = False
     network_paired = False
     try:
-        local = json.loads((root / "local.json").read_text(encoding="utf-8"))
-        book = json.loads((root / "peers.json").read_text(encoding="utf-8"))
+        local = json.loads((root / "local.json").read_text(encoding="utf-8-sig"))
+        book = json.loads((root / "peers.json").read_text(encoding="utf-8-sig"))
+        from chat_address import enabled
         config_ready = (isinstance(local, dict) and local.get("platform") == "minis"
                         and isinstance(local.get("device_id"), str) and bool(local["device_id"])
                         and isinstance(book, dict) and book.get("version") == 1
-                        and isinstance(book.get("peers"), dict) and bool(book["peers"]))
+                        and isinstance(book.get("peers"), dict) and (bool(book["peers"]) or enabled(local)))
         network = local.get("network", {}) if isinstance(local, dict) else {}
         network_paired = (isinstance(network, dict)
                           and isinstance(network.get("base_url"), str)

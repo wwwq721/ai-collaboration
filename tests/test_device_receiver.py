@@ -1,4 +1,5 @@
 """Phone receiver safety, deduplication and reply forwarding tests."""
+import asyncio
 import json
 import base64
 from contextlib import redirect_stderr
@@ -8,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import uuid
@@ -256,6 +258,324 @@ class ReceiverTests(unittest.TestCase):
         with self.assertRaises(BridgeError):
             Receiver(self.root, {**self.local, "network": {"base_url": "http://example.com", "token": "x"}},
                      self.peers, self.deliver)
+
+
+class NativeReceiverTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.local = {"platform": "minis", "device_id": "test-phone", "network": {
+            "base_url": "https://test-server.example", "token": "test-token", "native_chat_protocol": 2}}
+        self.source = {"device_id": "test-desktop", "software": "codex", "conversation_id": "test-new-source"}
+        self.target = {"device_id": "test-phone", "software": "minis", "conversation_id": "test-new-target"}
+        self.now = 2000000000
+        self.opener = FakeOpener()
+        self.receiver = Receiver(self.root, self.local, [], opener=self.opener, clock=lambda: self.now)
+        self.adapter = mock.Mock()
+        self.adapter.verify_target.return_value = {**self.target, "exists": True}
+        self.adapter.deliver.return_value = {"state": "accepted", "route": "follow-up", "scheduled_task_id": "test-native-job"}
+        self.adapter.current_chat.side_effect = AssertionError("receiver must not identify its resident environment")
+        self.adapter_patch = mock.patch("host_adapters.get_adapter", return_value=self.adapter)
+        self.adapter_patch.start()
+        self.addCleanup(self.adapter_patch.stop)
+
+    def message(self, **updates):
+        from chat_address import to_address
+        value = {"state": "delivery", "mode": "message", "native_chat_protocol": 2,
+                 "delivery_id": str(uuid.uuid4()), "peer": to_address(self.target),
+                 "conversation_id": self.target["conversation_id"], "source_ref": list(self.source.values()),
+                 "target_ref": list(self.target.values()), "expires_at": self.now + 300,
+                 "message": {"message": "test business", "source": "codex", "source_conversation": to_address(self.source)}}
+        value.update(updates)
+        return value
+
+    def allow(self, **updates):
+        permission = {"allowed": True, "allow_busy": False, "source_ref": list(self.source.values()),
+                      "target_ref": list(self.target.values())}
+        permission.update(updates)
+        self.opener.responses = [permission, {"state": "accepted"}]
+
+    def test_unregistered_source_and_target_use_central_refs_without_resident_identity(self):
+        self.allow()
+        delivery = self.message()
+        with mock.patch.dict("os.environ", {"MINIS_CHAT_SESSION_ID": "unrelated-resident-chat"}):
+            answer = self.receiver.process(delivery)
+        self.assertEqual(answer["receipt"], {"state": "queued", "stage": "minis_scheduler", "native_id": "test-native-job"})
+        self.adapter.verify_target.assert_called_once_with(self.target["conversation_id"])
+        self.adapter.current_chat.assert_not_called()
+        self.assertEqual(self.adapter.deliver.call_args.args[0], self.target["conversation_id"])
+        self.assertEqual(self.adapter.deliver.call_args.kwargs, {"source": "A2A", "wait_idle": 0})
+        self.assertEqual([req.full_url.rsplit("/", 1)[-1] for req, _ in self.opener.requests], ["authorize", "ack"])
+        self.receiver.process(delivery)
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+
+    def test_final_authorization_identity_mismatch_never_calls_native(self):
+        self.allow(target_ref=["test-phone", "minis", "different-target"])
+        self.assertEqual(self.receiver.process(self.message())["state"], "not_sent")
+        self.adapter.deliver.assert_not_called()
+
+    def test_wait_uses_original_chat_before_authorization(self):
+        self.allow(wait_idle=20)
+
+        def poll_until_idle(chat_id, wait_seconds):
+            self.assertEqual((chat_id, wait_seconds), (self.target["conversation_id"], 8))
+            self.assertEqual(self.opener.requests, [])
+            self.adapter.deliver.assert_not_called()
+
+        self.adapter.wait_for_idle.side_effect = poll_until_idle
+        answer = self.receiver.process(self.message(wait_idle=20, expires_at=self.now + 8))
+        self.assertEqual(answer["receipt"]["state"], "queued")
+        self.assertEqual([req.full_url.rsplit("/", 1)[-1] for req, _ in self.opener.requests], ["authorize", "ack"])
+        self.adapter.wait_for_idle.assert_called_once()
+
+    def test_missing_wait_in_final_authorization_cannot_start_native_delivery(self):
+        self.allow()
+        self.assertEqual(self.receiver.process(self.message(wait_idle=20))["state"], "not_sent")
+        self.adapter.deliver.assert_not_called()
+
+    def test_spoofed_source_and_wrong_target_are_not_sent(self):
+        from chat_address import to_address
+        for delivery in (self.message(source_ref=["test-desktop", "codex", "different-source"]),
+                         self.message(target_ref=["test-other-phone", "minis", "test-new-target"]),
+                         self.message(peer=to_address({**self.target, "conversation_id": "different-target"})),
+                         self.message(message={"message": "test", "source": "workbuddy", "source_conversation": to_address(self.source)})):
+            with self.subTest(delivery=delivery["delivery_id"]):
+                self.assertEqual(self.receiver.process(delivery)["state"], "not_sent")
+        self.adapter.verify_target.assert_not_called()
+        self.adapter.deliver.assert_not_called()
+
+    def test_static_source_alias_only_matches_its_exact_ref(self):
+        self.receiver.peers = [{**self.source, "alias": "TestSource"}]
+        delivery = self.message(message={"message": "test", "source": "codex", "source_conversation": "TestSource"})
+        self.allow()
+        self.assertEqual(self.receiver.process(delivery)["state"], "accepted")
+        forged = self.message(source_ref=["test-desktop", "codex", "different-source"],
+                              message={"message": "test", "source": "codex", "source_conversation": "TestSource"})
+        self.assertEqual(self.receiver.process(forged)["state"], "not_sent")
+        self.assertEqual(self.adapter.deliver.call_count, 1)
+
+    def test_failed_target_verification_preserves_not_sent_and_cannot_invoke(self):
+        self.adapter.verify_target.return_value = {**self.target, "conversation_id": "wrong", "exists": True}
+        self.assertEqual(self.receiver.process(self.message())["state"], "not_sent")
+        self.adapter.deliver.assert_not_called()
+        self.assertTrue(all(not req.full_url.endswith("/authorize") for req, _ in self.opener.requests))
+
+    def test_v2_poll_announces_capability_without_chat_registration(self):
+        self.receiver.poll(0)
+        self.assertIn("native_chat_protocol=2", self.opener.requests[0][0].full_url)
+        self.assertIn("wait_delivery=1", self.opener.requests[0][0].full_url)
+
+    def test_directory_control_uses_adapter_and_strips_history_without_business_invocation(self):
+        async def find(query):
+            self.assertEqual(query, "test title")
+            return {"chats": [{**self.target, "title": "test title", "group": "test group", "preview": "private history"}], "complete": False}
+        self.adapter.find_chats.side_effect = find
+        request = {"state": "control", "control_id": str(uuid.uuid4()), "operation": "find_chats",
+                   "data": {"software": "minis", "query": "test title"}, "expires_at": self.now + 30}
+        answer = self.receiver.process_control(request)
+        self.assertEqual(answer["state"], "control_done")
+        payload = json.loads(self.opener.requests[-1][0].data)
+        self.assertFalse(payload["result"]["complete"])
+        self.assertNotIn("preview", payload["result"]["chats"][0])
+        self.assertNotIn("private history", json.dumps(payload))
+        self.adapter.deliver.assert_not_called()
+        self.adapter.current_chat.assert_not_called()
+        self.receiver.process_control(request)
+        self.assertEqual(self.adapter.find_chats.call_count, 1)
+
+    def test_control_rejects_arbitrary_module_and_operation_before_adapter(self):
+        request = {"state": "control", "control_id": str(uuid.uuid4()), "operation": "find_chats",
+                   "data": {"software": "minis", "module": "untrusted"}, "expires_at": self.now + 30}
+        with self.assertRaises(BridgeError):
+            self.receiver.process_control(request)
+        self.adapter.find_chats.assert_not_called()
+        self.adapter.deliver.assert_not_called()
+
+    def test_capability_control_distinguishes_host_creation_from_network_path(self):
+        self.adapter.capabilities.return_value = {"software": "workbuddy", "create_chat_supported": True,
+                                                   "network_create_chat_supported": True}
+        request = {"state": "control", "control_id": str(uuid.uuid4()), "operation": "capabilities",
+                   "data": {"software": "workbuddy"}, "expires_at": self.now + 30}
+        self.receiver.process_control(request)
+        result = json.loads(self.opener.requests[-1][0].data)["result"]
+        self.assertIs(result["host_create_chat_supported"], True)
+        self.assertIs(result["create_chat_supported"], False)
+        self.assertIs(result["network_create_chat_supported"], False)
+        self.assertIn("网络收件路径", result["create_chat_reason"])
+        self.adapter.deliver.assert_not_called()
+
+    def test_live_dispatch_is_excluded_from_maintenance_uncertain_conversion(self):
+        delivery = self.message()
+        self.receiver._claim(delivery["delivery_id"], delivery)
+        self.receiver._processing.add(delivery["delivery_id"])
+        self.receiver.maintenance(force=True)
+        self.assertEqual(self.receiver._receipt(delivery["delivery_id"])["state"], "dispatching")
+        self.assertFalse(self.opener.requests)
+
+    def test_builtin_phone_public_deliver_does_not_consume_desktop_ticket(self):
+        self.adapter_patch.stop()
+        self.allow()
+        calls = []
+        def native(local, peer, mode, *args, root=None):
+            self.assertEqual(root, self.root)
+            calls.append((peer["conversation_id"], mode))
+            return ({"state": "idle"} if mode == "status" else {
+                "state": "accepted", "route": "follow-up", "scheduled_task_id": "test-builtin-job"})
+        with mock.patch("minis.invoke", side_effect=native), mock.patch("delivery_ticket.consume_local") as consume:
+            answer = self.receiver.process(self.message())
+        self.assertEqual(answer["receipt"], {"state": "queued", "stage": "minis_scheduler", "native_id": "test-builtin-job"})
+        consume.assert_not_called()
+        self.assertEqual([chat_id for chat_id, _ in calls], [self.target["conversation_id"]] * len(calls))
+        self.assertEqual([mode for _, mode in calls].count("send"), 1)
+
+    def test_other_chat_progresses_while_first_native_call_is_waiting(self):
+        from chat_address import to_address
+        first = self.message()
+        second_target = {**self.target, "conversation_id": "test-independent-target"}
+        second = self.message(peer=to_address(second_target), conversation_id=second_target["conversation_id"],
+                              target_ref=list(second_target.values()))
+        deliveries = iter((first, second))
+        first_started, second_done = threading.Event(), threading.Event()
+        self.adapter.verify_target.side_effect = lambda chat_id: {**self.target, "conversation_id": chat_id, "exists": True}
+        def poll(wait):
+            delivery = next(deliveries, {"state": "empty"})
+            if delivery is second:
+                self.assertTrue(first_started.wait(2))
+            return delivery
+        def request(method, path, payload=None, timeout=35):
+            if path == "/authorize":
+                target = self.target if payload["delivery_id"] == first["delivery_id"] else second_target
+                return {"allowed": True, "source_ref": list(self.source.values()), "target_ref": list(target.values())}
+            return {"state": "accepted"}
+        def deliver(local, peer, text, delivery_id):
+            if peer["conversation_id"] == self.target["conversation_id"]:
+                first_started.set()
+                self.assertTrue(second_done.wait(2))
+            else:
+                second_done.set()
+            return {"state": "accepted", "route": "follow-up", "scheduled_task_id": "test-native-" + delivery_id}
+        self.receiver.poll = poll
+        self.receiver._request = request
+        self.receiver.deliver_callback = deliver
+        deadline = time.monotonic() + 3
+        self.receiver.run(wait=0, stop=lambda: second_done.is_set() or time.monotonic() > deadline)
+        self.assertTrue(first_started.is_set())
+        self.assertTrue(second_done.is_set())
+        self.assertEqual(self.receiver._receipt(first["delivery_id"])["state"], "accepted")
+        self.assertEqual(self.receiver._receipt(second["delivery_id"])["state"], "accepted")
+
+
+class RegistryReceiverTests(unittest.TestCase):
+    def setUp(self):
+        import host_registry as registry
+        with registry._LOCK:
+            adapters, software = dict(registry._ADAPTERS), set(registry.NATIVE_SOFTWARE)
+        def restore():
+            with registry._LOCK:
+                registry._ADAPTERS.clear()
+                registry._ADAPTERS.update(adapters)
+                registry.NATIVE_SOFTWARE.clear()
+                registry.NATIVE_SOFTWARE.update(software)
+        self.addCleanup(restore)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def exercise(self, awaitable=False, lose_ack=False):
+        import host_registry as registry
+        from a2a_state import Limits, Mailbox
+        from chat_address import to_address
+        from device_queue import DeviceQueue
+        from message_delivery import request_hash
+        software = "fictional-receiver"
+        target = {"device_id": "test-phone", "software": software, "conversation_id": "test-target"}
+        source = {"device_id": "test-pc", "software": "codex", "conversation_id": "test-source"}
+        local = {"platform": "minis", "device_id": target["device_id"], "network": {
+            "base_url": "https://test-central.example", "token": "test-device-token", "native_chat_protocol": 2}}
+        box, calls = Mailbox(self.root, Limits(native_chat_protocol=2)), []
+        queue = DeviceQueue(box)
+        queue.next(target["device_id"], native_chat_protocol=2, message_capable=True)
+        task_id = str(uuid.uuid4())
+        row, _ = box.claim_message(task_id, to_address(target), target["conversation_id"], "test-owner", "test-message", "test-instance",
+                                   source, target, request_hash(target, "test body"))
+        queue.enqueue(target["device_id"], to_address(target), target["conversation_id"], {
+            "message": "test body", "source": "codex", "source_conversation": to_address(source)},
+            task_id, row["address"], 60)
+        delivery = queue.next(target["device_id"], native_chat_protocol=2, message_capable=True)
+        fixture = self
+        receipt = {"state": "queued" if awaitable else "accepted", "stage": "host_queue" if awaitable else "native_host",
+                   "native_id": "test-custom-native"}
+        class ContractAdapter:
+            def __init__(self, config, name, peers=None, root=None):
+                fixture.assertEqual((config["device_id"], name), (target["device_id"], software))
+            def current_chat(self, environ=None):
+                raise AssertionError("receiver cannot identify its resident environment")
+            async def find_chats(self, query=""):
+                return {"chats": [], "complete": True}
+            def verify_target(self, chat_id):
+                fixture.assertEqual(chat_id, target["conversation_id"])
+                return {**target, "exists": True}
+            def capabilities(self):
+                return {"software": software, "create_chat_supported": False}
+            def deliver(self, chat_id, text, message_id, source="", wait_idle=300, permit=None):
+                fixture.assertEqual((chat_id, message_id), (target["conversation_id"], task_id))
+                fixture.assertEqual((source, wait_idle, permit), ("A2A", 0, None))
+                fixture.assertEqual(receiver._receipt(task_id)["state"], "dispatching")
+                fixture.assertIsNotNone(box.row(task_id)["issued_at"])
+                calls.append(message_id)
+                return {"state": "accepted", "receipt": receipt}
+        class AsyncAdapter(ContractAdapter):
+            async def deliver(self, *args, **kwargs):
+                await asyncio.sleep(0)
+                return super().deliver(*args, **kwargs)
+        factory = AsyncAdapter if awaitable else ContractAdapter
+        registry.register_adapter(software, factory, ["FICTIONAL_RECEIVER_CHAT_ID"])
+        self.assertFalse(hasattr(factory, "invoke"))
+        from message_delivery import native_receipt_allowed
+        for unsupported_stage in ("minis_scheduler", "external_service"):
+            self.assertFalse(native_receipt_allowed(software, {"state": "queued", "stage": unsupported_stage}))
+        from access_policy import Policy
+        from managed_bridge import ManagedBridge
+        central = {"device_id": source["device_id"], "a2a": {"native_chat_protocol": 2,
+                   "device_tokens": {target["device_id"]: local["network"]["token"]}}}
+        bridge = ManagedBridge(self.root, central, {}, Policy(self.root, central, {}), box, "test-instance")
+        class QueueOpener:
+            def __init__(self):
+                self.requests, self.acks = [], 0
+            def open(self, request, timeout=0):
+                fixture.assertEqual(request.get_header("Authorization"), "Bearer test-device-token")
+                fixture.assertIn("/devices/test-phone/", request.full_url)
+                self.requests.append(request)
+                body = json.loads(request.data)
+                if request.full_url.endswith("/authorize"):
+                    return Response(queue.authorize(target["device_id"], body["delivery_id"], "test-instance",
+                                                    bridge.decision))
+                fixture.assertTrue(request.full_url.endswith("/ack"))
+                queue.ack(target["device_id"], body["delivery_id"], body["state"],
+                          body.get("scheduled_task_id"), body.get("receipt"))
+                self.acks += 1
+                return Response({"state": "rejected" if lose_ack and self.acks == 1 else "accepted"})
+        opener = QueueOpener()
+        receiver = Receiver(self.root, local, [], opener=opener)
+        with mock.patch.dict("os.environ", {"FICTIONAL_RECEIVER_CHAT_ID": "unrelated-resident-chat"}):
+            if lose_ack:
+                with self.assertRaises(BridgeError):
+                    receiver.process(delivery)
+            answer = receiver.process(delivery)
+            receiver.process(delivery)
+        self.assertEqual(answer["receipt"], receipt)
+        self.assertEqual(calls, [task_id])
+        self.assertEqual(box.receipt_for("test-owner", "test-message")["state"], receipt["state"])
+        self.assertEqual(queue.state(task_id), "accepted")
+        with box.connect() as db:
+            self.assertIsNone(db.execute("SELECT text FROM device_deliveries WHERE delivery_id=?", (task_id,)).fetchone()[0])
+
+    def test_five_interface_sync_adapter_has_no_invoke_and_gets_central_ack(self):
+        self.exercise()
+
+    def test_five_interface_async_adapter_retries_only_lost_ack(self):
+        self.exercise(awaitable=True, lose_ack=True)
 
 
 class ReplyForwardingTests(unittest.TestCase):

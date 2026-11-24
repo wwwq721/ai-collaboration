@@ -87,7 +87,12 @@ class UpgradeTests(unittest.TestCase):
     def test_mobile_and_desktop_exclude_retired_ui(self):
         manifest,payload=upgrade.verify(self.package,self.sha,"mobile")
         self.assertEqual(set(payload),upgrade.allowed("mobile"))
-        self.assertEqual(len(payload), 36)
+        self.assertEqual(len(payload), 39)
+        manuals = {"SKILL.md", "程序修改说明.md"}
+        self.assertLessEqual(manuals, set(payload))
+        self.assertNotIn("使用说明.md", payload)
+        self.assertLessEqual(manuals, upgrade.allowed("desktop"))
+        self.assertTrue({"scripts/chat_address.py", "scripts/host_registry.py"} <= set(payload))
         self.assertNotIn(upgrade.MCP_FALLBACK, payload)
         self.assertTrue(upgrade.MCP_FALLBACK_FILES.isdisjoint(payload))
         self.assertTrue({"scripts/managed_bridge.py","scripts/managed_setup.py","scripts/manage_upgrade.py","scripts/access_policy.py"} <= set(payload))
@@ -110,7 +115,7 @@ class UpgradeTests(unittest.TestCase):
         self.assertFalse((self.backup/"files/local.json").exists())
 
     def test_missing_required_code_or_guide_refused(self):
-        for name,target in (("scripts/managed_setup.py","mobile"),("scripts/managed_bridge.py","desktop"),("references/setup.md","desktop")):
+        for name,target in (("scripts/managed_setup.py","mobile"),("scripts/managed_bridge.py","desktop"),("references/setup.md","desktop"),("SKILL.md","mobile"),("程序修改说明.md","desktop")):
             path=self.source/name;body=path.read_bytes();path.unlink()
             with self.assertRaises(upgrade.UpgradeError):upgrade.build(self.source,self.installed,target,"v1",self.base/(target+"-missing.zip"))
             path.write_bytes(body)
@@ -220,7 +225,7 @@ class UpgradeTests(unittest.TestCase):
             upgrade.portable(self.source, self.base / 'bad-portable.zip')
         # Phones do not inspect or carry a dormant desktop-only archive.
         result = upgrade.build(self.source, self.installed, 'mobile', 'phone', self.base / 'phone-only.zip')
-        self.assertEqual(result['files'], 36)
+        self.assertEqual(result['files'], 39)
 
     @unittest.skipUnless(os.name=='nt','PowerShell Pack is Windows-specific')
     def test_powershell_pack_uses_portable_with_fictional_root(self):

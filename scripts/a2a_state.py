@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import re
+import shutil
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -22,6 +23,8 @@ class Limits:
     max_active_tasks: int = 16
     max_text_bytes: int = 65536
     cleanup_interval_seconds: int = 60
+    native_chat_protocol: int = 1
+    max_queue_bytes: int = 16 * 1024 * 1024
 
     def __post_init__(self):
         if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0
@@ -31,8 +34,54 @@ class Limits:
     @classmethod
     def from_root(cls, root):
         path = Path(root) / "local.json"
-        config = json.loads(path.read_text(encoding="utf-8-sig")).get("a2a", {}) if path.exists() else {}
-        return cls(**{k: config[k] for k in cls.__dataclass_fields__ if k in config})
+        local = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+        return cls.from_local(local)
+
+    @classmethod
+    def from_local(cls, local):
+        from chat_address import enabled
+        config = local.get("a2a", {})
+        config = config if isinstance(config, dict) else {}
+        values = {k: config[k] for k in cls.__dataclass_fields__ if k in config}
+        values["native_chat_protocol"] = 2 if enabled(local) else 1
+        return cls(**values)
+
+    @property
+    def native_v2(self):
+        return self.native_chat_protocol == 2
+
+    def check_storage(self, db, directory, incoming=0, *, tables=None):
+        """Admission and byte accounting share the caller's write transaction.
+
+        Payloads are counted where they are stored, once. A small row allowance
+        covers SQLite indexes and fixed fields without making chat count a cap.
+        """
+        if not self.native_v2:
+            return
+        known = {"replies", "outgoing", "device_deliveries", "device_controls",
+                 "device_protocols", "pending_results", "receipts", "control_receipts"}
+        tables = known if tables is None else set(tables) & known
+        total = 0
+        for table in tables:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                continue
+            columns = [row[1] for row in db.execute('PRAGMA table_info("' + table + '")')]
+            expression = "512" + "".join('+coalesce(length(CAST("' + column + '" AS BLOB)),0)'
+                                         for column in columns)
+            total += db.execute('SELECT coalesce(sum(' + expression + '),0) FROM "' + table + '"').fetchone()[0]
+        if total + max(0, incoming) > self.max_queue_bytes:
+            raise BridgeError("短期队列字节空间已满，尚未可靠入队；请等已有消息完成或过期", "not_sent")
+        try:
+            free = shutil.disk_usage(directory).free
+        except OSError as error:
+            raise BridgeError("无法确认队列磁盘空间，尚未可靠入队", "not_sent") from error
+        if free < max(1024 * 1024, incoming * 2):
+            raise BridgeError("队列磁盘剩余空间不足，尚未可靠入队", "not_sent")
+
+
+def stored_bytes(*values):
+    """Conservative cost for one new SQLite row, excluding duplicated bodies."""
+    return 512 + sum(len(str(value).encode("utf8")) for value in values if value is not None)
 
 
 class Mailbox:
@@ -64,7 +113,9 @@ class Mailbox:
                                ("request_hash", "TEXT"), ("receipt_state", "TEXT"),
                                ("receipt_stage", "TEXT"), ("native_id", "TEXT"),
                                ("external_result", "TEXT"), ("external_result_at", "REAL"),
-                               ("external_result_state", "TEXT")]:
+                               ("external_result_state", "TEXT"),
+                               ("operation", "TEXT NOT NULL DEFAULT 'deliver'"),
+                               ("create_marker", "TEXT")]:
                 if name not in columns:
                     db.execute("ALTER TABLE replies ADD COLUMN " + name + " " + kind)
             columns = {r[1] for r in db.execute("PRAGMA table_info(outgoing)")}
@@ -95,8 +146,11 @@ class Mailbox:
             ).fetchone()
             if old:
                 raise BridgeError("消息已对应任务 " + old["task_id"] + "，请查询原任务，未重复投递")
-            if db.execute("SELECT count(*) FROM replies WHERE state='waiting'").fetchone()[0] >= self.limits.max_active_tasks:
+            if not self.limits.native_v2 and db.execute("SELECT count(*) FROM replies WHERE state='waiting'").fetchone()[0] >= self.limits.max_active_tasks:
                 raise BridgeError("当前待办已达上限，请等已有任务结束；未投递新任务")
+            self.limits.check_storage(db, self.path.parent, stored_bytes(
+                task_id, address, agent, conversation, owner, message_id, instance,
+                json.dumps(source_ref), json.dumps(target_ref)))
             try:
                 db.execute(
                     "INSERT INTO replies(task_id,address,agent,conversation,owner,message_id,instance,state,result,created,source_ref,target_ref) "
@@ -114,23 +168,28 @@ class Mailbox:
                 if old:
                     raise BridgeError("消息已对应任务 " + old["task_id"] + "，请查询原任务，未重复投递")
                 raise
+            self.limits.check_storage(db, self.path.parent)
         return address
 
     def claim_message(self, task_id, agent, conversation, owner, message_id, instance,
-                      source_ref, target_ref, request_hash):
+                      source_ref, target_ref, request_hash, operation="deliver"):
         """Reserve a native handoff before issuing it; duplicates only read its receipt."""
         from access_policy import chat_ref
+        from chat_address import MAX_ADDRESS_LENGTH
         source_ref, target_ref = chat_ref(source_ref), chat_ref(target_ref)
-        if (not all(isinstance(v, str) and 0 < len(v) <= 512
-                    for v in (task_id, agent, conversation, owner, message_id, instance))
-                or not isinstance(request_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", request_hash)):
+        if (not isinstance(agent, str) or not 0 < len(agent) <= MAX_ADDRESS_LENGTH
+                or not all(isinstance(v, str) and 0 < len(v) <= 512
+                           for v in (task_id, conversation, owner, message_id, instance))
+                or not isinstance(request_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", request_hash)
+                or operation not in {"deliver", "create_chat"}
+                or operation == "create_chat" and not self.limits.native_v2):
             raise BridgeError("消息登记字段无效")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT * FROM replies WHERE owner=? AND message_id=? AND mode='message'",
                              (owner, message_id)).fetchone()
             if old:
-                if (old["request_hash"] != request_hash
+                if (old["request_hash"] != request_hash or old["operation"] != operation
                         or json.loads(old["source_ref"]) != source_ref
                         or json.loads(old["target_ref"]) != target_ref):
                     raise BridgeError("消息编号与已登记的目标或正文冲突")
@@ -138,14 +197,19 @@ class Mailbox:
             if db.execute("SELECT 1 FROM replies WHERE task_id=? OR (agent=? AND owner=? AND message_id=?)",
                           (task_id, agent, owner, message_id)).fetchone():
                 raise BridgeError("该编号已用于其他投递记录")
-            if db.execute("SELECT count(*) FROM replies WHERE state='waiting'").fetchone()[0] >= self.limits.max_active_tasks:
+            if not self.limits.native_v2 and db.execute("SELECT count(*) FROM replies WHERE state='waiting'").fetchone()[0] >= self.limits.max_active_tasks:
                 raise BridgeError("当前待投递消息已达上限")
+            self.limits.check_storage(db, self.path.parent, stored_bytes(
+                task_id, "MSG-" + task_id, agent, conversation, owner, message_id, instance,
+                json.dumps(source_ref), json.dumps(target_ref), request_hash, operation))
+            create_marker = secrets.token_hex(16) if operation == "create_chat" else None
             db.execute(
                 "INSERT INTO replies(task_id,address,agent,conversation,owner,message_id,instance,state,result,"
-                "created,source_ref,target_ref,mode,request_hash,receipt_state,receipt_stage) "
-                "VALUES(?,?,?,?,?,?,?,'waiting',NULL,?,?,?,'message',?,'waiting','relay')",
+                "created,source_ref,target_ref,mode,request_hash,receipt_state,receipt_stage,operation,create_marker) "
+                "VALUES(?,?,?,?,?,?,?,'waiting',NULL,?,?,?,'message',?,'waiting','relay',?,?)",
                 (task_id, "MSG-" + task_id, agent, conversation, owner, message_id, instance, time.time(),
-                 json.dumps(source_ref), json.dumps(target_ref), request_hash))
+                 json.dumps(source_ref), json.dumps(target_ref), request_hash, operation, create_marker))
+            self.limits.check_storage(db, self.path.parent)
             return dict(db.execute("SELECT * FROM replies WHERE task_id=?", (task_id,)).fetchone()), True
 
     @staticmethod
@@ -219,10 +283,12 @@ class Mailbox:
                     return False
                 raise BridgeError("该消息已有不同的外部结果")
             self._expire_external_results(db, now)
-            if db.execute("SELECT count(*) FROM replies WHERE mode='message' AND external_result IS NOT NULL").fetchone()[0] >= self.limits.max_completed_tasks:
+            if not self.limits.native_v2 and db.execute("SELECT count(*) FROM replies WHERE mode='message' AND external_result IS NOT NULL").fetchone()[0] >= self.limits.max_completed_tasks:
                 raise BridgeError("外部正文短期缓存已满")
+            self.limits.check_storage(db, self.path.parent, len(text.encode("utf8")))
             db.execute("UPDATE replies SET external_result=?,external_result_at=?,external_result_state='ready',"
                        "result_hash=? WHERE task_id=?", (text, now, digest, task_id))
+            self.limits.check_storage(db, self.path.parent)
             return True
 
     def pending_external_results(self):
@@ -282,7 +348,9 @@ class Mailbox:
                 raise BridgeError("该 A2A 任务已有结果，未覆盖")
             if row["state"] != "waiting":
                 raise BridgeError("该 A2A 任务已停止等待，未提交新结果")
+            self.limits.check_storage(db, self.path.parent, len(text.encode("utf8")))
             db.execute("UPDATE replies SET result=? WHERE task_id=?", (text, row["task_id"]))
+            self.limits.check_storage(db, self.path.parent)
 
     def finish(self, task_id, state):
         with self.connect() as db:
@@ -328,11 +396,13 @@ class Mailbox:
 
     def save_outgoing(self, source, peer, context_id, task_id):
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "INSERT INTO outgoing(source,peer,context_id,task_id,updated) VALUES(?,?,?,?,?) ON CONFLICT(source,peer) "
                 "DO UPDATE SET context_id=excluded.context_id, task_id=excluded.task_id,updated=excluded.updated",
                 (source, peer, context_id, task_id, time.time()),
             )
+            self.limits.check_storage(db, self.path.parent)
 
     def forget_outgoing(self, source, peer):
         with self.connect() as db:
@@ -350,9 +420,11 @@ class Mailbox:
                 db.execute("UPDATE replies SET result=NULL,result_hash=?,finished=coalesce(finished,created) WHERE task_id=?",
                            (hashlib.sha256(row["result"].encode("utf8")).hexdigest(), row["task_id"]))
             db.execute("DELETE FROM replies WHERE state<>'waiting' AND finished<?", (now-self.limits.metadata_ttl_seconds,))
-            db.execute("DELETE FROM replies WHERE task_id IN (SELECT task_id FROM replies WHERE state<>'waiting' ORDER BY finished DESC LIMIT -1 OFFSET ?)",
-                       (int(self.limits.max_metadata),))
+            if not self.limits.native_v2:
+                db.execute("DELETE FROM replies WHERE task_id IN (SELECT task_id FROM replies WHERE state<>'waiting' ORDER BY finished DESC LIMIT -1 OFFSET ?)",
+                           (int(self.limits.max_metadata),))
             db.executemany("DELETE FROM outgoing WHERE task_id=?", [(v,) for v in removed_tasks])
             db.execute("DELETE FROM outgoing WHERE updated<?", (now-self.limits.metadata_ttl_seconds,))
-            db.execute("DELETE FROM outgoing WHERE rowid IN (SELECT rowid FROM outgoing ORDER BY updated DESC LIMIT -1 OFFSET ?)",
-                       (int(self.limits.max_metadata),))
+            if not self.limits.native_v2:
+                db.execute("DELETE FROM outgoing WHERE rowid IN (SELECT rowid FROM outgoing ORDER BY updated DESC LIMIT -1 OFFSET ?)",
+                           (int(self.limits.max_metadata),))

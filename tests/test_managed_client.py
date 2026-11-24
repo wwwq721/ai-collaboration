@@ -147,7 +147,8 @@ class RoutingTests(unittest.TestCase):
             send.run({"to": "Minis", "text": "new task"}, self.root)
 
     def test_phone_single_source_device_token_and_multiple_source_tokens(self):
-        local = {"device_id": "phone", "platform": "minis", "network": {"managed_ui": True, "token": "fake-device"}}
+        local = {"device_id": "phone", "platform": "minis", "network": {
+            "managed_ui": True, "base_url": "https://pc.example", "token": "fake-device"}}
         self.assertEqual(client.source_token(local, {"Minis": PHONE}, PHONE), "fake-device")
         peers = {"Minis": PHONE, "Other": {**PHONE, "alias": "Other", "conversation_id": "another"}}
         with self.assertRaises(BridgeError):
@@ -347,7 +348,8 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
         self.deliver.assert_not_awaited()
 
     async def test_mobile_report_retry_never_repeats_native_notification(self):
-        local = {"platform": "minis", "device_id": "phone", "network": {"managed_ui": True}}
+        local = {"platform": "minis", "device_id": "phone", "network": {
+            "managed_ui": True, "base_url": "https://pc.example"}}
         watcher = ResultWatcher(self.root, local, [PC, PHONE], query=self.query, deliver=self.deliver)
         job = self.prepare(watcher, PHONE, PC)
         with mock.patch("device_receiver.report_notification", side_effect=BridgeError("offline")) as report:

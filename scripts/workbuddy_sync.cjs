@@ -6,6 +6,8 @@ const path = require("node:path");
 const { randomUUID, randomBytes, createHash } = require("node:crypto");
 const http = require("node:http");
 let sending = false;
+let creationSubmitted = false;
+const CREATE_TAG = "ai_collaboration_create";
 
 function admissionId() {
   const bytes = randomBytes(16);
@@ -39,9 +41,12 @@ async function consumePermission(input) {
       !Number.isInteger(input.consumePort) || input.consumePort < 1 || input.consumePort > 65535) {
     throw new Error("原生投递缺少一次性后台许可");
   }
-  const body = JSON.stringify({ticket: input.permit.ticket, task_id: input.permit.task_id,
+  const binding = {ticket: input.permit.ticket, task_id: input.permit.task_id,
     action: input.permit.action || "task", target: input.target, message_id: input.messageId,
-    text_hash: createHash("sha256").update(input.text, "utf8").digest("hex")});
+    text_hash: createHash("sha256").update(input.text, "utf8").digest("hex")};
+  // Absence continues to mean ordinary delivery for existing callers.
+  if (input.mode === "create_chat") binding.operation = "create_chat";
+  const body = JSON.stringify(binding);
   const permission = await new Promise((resolve, reject) => {
     const req = http.request({hostname: "127.0.0.1", port: input.consumePort,
       path: "/collaboration/consume", method: "POST",
@@ -67,10 +72,37 @@ async function consumePermission(input) {
   if (permission.allowed !== true || typeof permission.allow_busy !== "boolean") {
     throw new Error("后台未确认最终投递许可");
   }
+  if (input.mode === "create_chat" && (permission.operation !== "create_chat" ||
+      typeof permission.create_marker !== "string" || !/^[0-9a-f]{32}$/.test(permission.create_marker))) {
+    throw new Error("后台未确认创建操作与持久归属标记");
+  }
+  return permission;
 }
 
 async function main() {
   const input = JSON.parse(fs.readFileSync(0, "utf8"));
+  const creating = input.mode === "create_chat";
+  if (creating) {
+    if (input.managed !== true || input.confirmDelivery !== true ||
+        input.permit?.operation !== "create_chat" ||
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.conversationId || "") ||
+        input.target?.software !== "workbuddy" || input.target?.conversation_id !== input.conversationId ||
+        typeof input.target?.device_id !== "string" || !input.target.device_id ||
+        !Number.isInteger(input.waitIdle) || input.waitIdle < 0 || input.waitIdle > 600 ||
+        typeof input.messageId !== "string" || !/^[A-Za-z0-9._:-]{1,200}$/.test(input.messageId)) {
+      throw new Error("新建原聊天需要明确的本机目标和创建专用许可");
+    }
+    let payload;
+    try { payload = JSON.parse(input.text); } catch (_) {}
+    const fields = ["message", "source", "source_conversation"];
+    if (!payload || Array.isArray(payload) || Object.keys(payload).length !== fields.length ||
+        !fields.every(key => typeof payload[key] === "string" && payload[key].trim()) ||
+        Buffer.byteLength(payload.message, "utf8") > 65536) {
+      throw new Error("新建原聊天的首条业务消息须保留三个标准字段");
+    }
+  } else if (input.permit?.operation === "create_chat") {
+    throw new Error("创建专用许可不能用于普通原生操作");
+  }
   const bundle = new Module(input.sdkFile, module);
   bundle.filename = input.sdkFile;
   bundle.paths = Module._nodeModulePaths(path.dirname(input.sdkFile));
@@ -89,83 +121,151 @@ async function main() {
     logger: { error: () => {}, info: () => {}, debug: () => {} },
     logLevel: "error",
   });
-  const channel = "executor:" + input.deviceId;
-  async function request(type, args, timeoutMs = 40000) {
-    const reply = await sdk.request(
-      channel,
-      { type, args, commandId: randomUUID() },
-      { timeoutMs },
-    );
-    const body = reply.payload;
-    if (!body || body.success !== true || body.result?.errorCode) {
-      const code = body?.result?.errorCode || body?.code || body?.error?.code;
-      const error = new Error(body?.result?.message || body?.error?.message ||
-        (typeof body?.error === "string" ? body.error : "宿主拒绝请求"));
-      // Only explicit native no-admission codes prove no prompt was accepted.
-      // Generic rejections and transport failures after submit stay uncertain.
-      error.notSent = ["writer_occupied", "busy", "conversation_busy", "conversation_writer_occupied"]
-        .includes(typeof code === "string" ? code.toLowerCase() : "");
-      throw error;
-    }
-    return body.result;
+  if (!sdk || typeof sdk.close !== "function") {
+    throw new Error("WorkBuddy 原生 SDK 缺少可用的关闭接口，未执行操作");
   }
-  const until = Date.now() + input.waitIdle * 1000;
-  let snapshot;
-  do {
-    snapshot = await request("wb:conversations:get", [input.conversationId]);
-    if (snapshot?.info?.id !== input.conversationId) {
-      throw new Error("返回的聊天编号不匹配，未发信");
+  try {
+    const channel = "executor:" + input.deviceId;
+    async function request(type, args, timeoutMs = 40000) {
+      const reply = await sdk.request(
+        channel,
+        { type, args, commandId: randomUUID() },
+        { timeoutMs },
+      );
+      const body = reply.payload;
+      if (!body || body.success !== true || body.result?.errorCode) {
+        const code = body?.result?.errorCode || body?.code || body?.error?.code;
+        const error = new Error(body?.result?.message || body?.error?.message ||
+          (typeof body?.error === "string" ? body.error : "宿主拒绝请求"));
+        // Only explicit native no-admission codes prove no prompt was accepted.
+        // Generic rejections and transport failures after submit stay uncertain.
+        error.notSent = ["writer_occupied", "busy", "conversation_busy", "conversation_writer_occupied"]
+          .includes(typeof code === "string" ? code.toLowerCase() : "");
+        throw error;
+      }
+      return body.result;
     }
-    if (input.managed && input.mode !== "status" && !promptReady(snapshot.info.state) && !input.waitIdle) {
-      throw new Error("WorkBuddy 原聊天忙，未提交；不支持忙时插入");
+    if (input.mode === "find_chats") {
+      if (typeof input.query !== "string" || input.query.length > 200) {
+        throw new Error("聊天标题查询无效");
+      }
+      // The installed remote binding delegates list to the native local catalog.
+      // Page through info metadata only. requests/inputHistory contain bodies and
+      // must never be used as a substitute for this directory.
+      const chats = [];
+      const seen = new Set();
+      const size = 100;
+      for (let page = 1; ; page++) {
+        const result = await request("wb:conversations:list", [{page, size}]);
+        if (!result || !Array.isArray(result.items)) throw new Error("聊天目录格式不受支持");
+        let added = 0;
+        for (const info of result.items) {
+          if (!info || (info.transport !== undefined && info.transport !== "local")) continue;
+          if (typeof info.id !== "string" || !info.id) throw new Error("聊天目录缺少编号");
+          if (seen.has(info.id)) continue;
+          seen.add(info.id);
+          added++;
+          const title = typeof info.title === "string" ? info.title : "";
+          if (title.toLocaleLowerCase().includes(input.query.toLocaleLowerCase())) {
+            chats.push({id: info.id, title});
+          }
+        }
+        if (result.partial === true) return {chats, complete: false};
+        const total = Number.isInteger(result.total) && result.total >= 0 ? result.total : undefined;
+        const more = typeof result.hasMore === "boolean" ? result.hasMore :
+          total !== undefined ? page * size < total : result.items.length >= size;
+        if (!more) return {chats, complete: true};
+        if (!added || !result.items.length) return {chats, complete: false};
+      }
     }
-    if (input.mode === "status" || !input.waitIdle || promptReady(snapshot.info.state)) {
-      break;
+    if (!["status", "send", "create_chat"].includes(input.mode)) throw new Error("不支持该原生操作");
+    const until = Date.now() + input.waitIdle * 1000;
+    let snapshot;
+    let createMarker;
+    const checkCreated = value => {
+      if (value?.info?.id !== input.conversationId || value.info.transport !== "local" ||
+          value.info.tags?.[CREATE_TAG] !== createMarker) {
+        throw new Error("新建原聊天的编号、软件路由或归属标记未获确认");
+      }
+    };
+    if (creating) {
+      const permission = await consumePermission(input);
+      // Only the opaque ticket's persisted backend binding supplies this marker.
+      // Peer tags and unapproved permit/input extras never supply authority.
+      createMarker = permission.create_marker;
+      creationSubmitted = true;
+      snapshot = await request("wb:conversations:create", [{
+        conversationId: input.conversationId, transport: "local", origin: "desktop", kind: "task",
+        tags: {[CREATE_TAG]: createMarker},
+      }]);
+      // An empty/ambiguous create reply does not become a first-send attempt.
+      // Recovery, if implemented later, must be a separate metadata-only step.
+      checkCreated(snapshot);
     }
-    if (Date.now() >= until) throw new Error("等待对方空闲超时，未发信");
-    await new Promise((resolve) => setTimeout(resolve, 3000));
-  } while (true);
-  if (input.mode === "status") {
-    return { state: snapshot.info.state, title: snapshot.info.title };
-  }
-  if (input.managed) await consumePermission(input);
-  // A timeout after this point is ambiguous. Never automatically publish again.
-  sending = true;
-  const admission = admissionId();
-  const wireText = input.confirmDelivery ? nativeWireText(input.text) : input.text;
-  const receipt = await request("wb:conversations:sendPrompt", [
-    input.conversationId,
-    [{ type: "text", text: wireText }],
-    // The installed native admission path enqueues a race with another writer.
-    // queueDelivery:'steer' is intentionally absent. No submitted RPC is retried.
-    { clientRequestId: input.messageId, _expectQueueReceipt: true,
-      ...(input.confirmDelivery ? { _meta: { "codebuddy.ai/conversationRequestId": admission } } : {}) },
-  ]);
-  if (!input.confirmDelivery) {
-    return { state: "accepted", route: receipt?.disposition === "queued" ? "native-queue" : "native-sendPrompt" };
-  }
-  if (receipt?.disposition === "queued" && typeof receipt.item?.id === "string" &&
-      receipt.item.id && receipt.item.clientRequestId === input.messageId) {
-    return {state: "accepted", route: "native-queue",
-      receipt: {state: "queued", stage: "host_queue", native_id: receipt.item.id}};
-  }
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt) await new Promise(resolve => setTimeout(resolve, 250));
-    try {
-      // edge-sync exposes requests, not the desktop-only inputHistory API.
-      const history = await request("wb:conversations:requests", [input.conversationId, 0, 3], 3000);
-      const matching = Array.isArray(history?.items) ? history.items.filter(entry => entry?.id === admission) : [];
-      const entry = matching.length === 1 ? matching[0] : null;
-      const content = entry?.userMessage?.content;
-      const accepted = Array.isArray(content) && content.length === 1 &&
-        content[0]?.type === "text" && content[0].text === wireText;
-      if (accepted) return {state: "accepted", route: "native-sendPrompt",
-        receipt: {state: "accepted", stage: "native_host", native_id: admission}};
-    } catch (_) {
-      // Only bounded reads may repeat. No failure can resubmit the prompt.
+    const finish = result => creating ? {...result, created_chat: {
+      device_id: input.target.device_id, software: "workbuddy", conversation_id: input.conversationId,
+    }} : result;
+    do {
+      if (!snapshot) snapshot = await request("wb:conversations:get", [input.conversationId]);
+      if (snapshot?.info?.id !== input.conversationId) {
+        throw new Error("返回的聊天编号不匹配，未发信");
+      }
+      if (creating) checkCreated(snapshot);
+      if (input.managed && input.mode !== "status" && !promptReady(snapshot.info.state) && !input.waitIdle) {
+        throw new Error("WorkBuddy 原聊天忙，未提交；不支持忙时插入");
+      }
+      if (input.mode === "status" || !input.waitIdle || promptReady(snapshot.info.state)) {
+        break;
+      }
+      if (Date.now() >= until) throw new Error("等待对方空闲超时，未发信");
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      snapshot = undefined;
+    } while (true);
+    if (input.mode === "status") {
+      return { state: snapshot.info.state, title: snapshot.info.title };
     }
+    if (input.managed && !creating) await consumePermission(input);
+    // A timeout after this point is ambiguous. Never automatically publish again.
+    sending = true;
+    const admission = admissionId();
+    const wireText = input.confirmDelivery ? nativeWireText(input.text) : input.text;
+    const receipt = await request("wb:conversations:sendPrompt", [
+      input.conversationId,
+      [{ type: "text", text: wireText }],
+      // The installed native admission path enqueues a race with another writer.
+      // queueDelivery:'steer' is intentionally absent. No submitted RPC is retried.
+      { clientRequestId: input.messageId, _expectQueueReceipt: true,
+        ...(input.confirmDelivery ? { _meta: { "codebuddy.ai/conversationRequestId": admission } } : {}) },
+    ]);
+    if (!input.confirmDelivery) {
+      return finish({ state: "accepted", route: receipt?.disposition === "queued" ? "native-queue" : "native-sendPrompt" });
+    }
+    if (receipt?.disposition === "queued" && typeof receipt.item?.id === "string" &&
+        receipt.item.id && receipt.item.clientRequestId === input.messageId) {
+      return finish({state: "accepted", route: "native-queue",
+        receipt: {state: "queued", stage: "host_queue", native_id: receipt.item.id}});
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 250));
+      try {
+        // edge-sync exposes requests, not the desktop-only inputHistory API.
+        const history = await request("wb:conversations:requests", [input.conversationId, 0, 3], 3000);
+        const matching = Array.isArray(history?.items) ? history.items.filter(entry => entry?.id === admission) : [];
+        const entry = matching.length === 1 ? matching[0] : null;
+        const content = entry?.userMessage?.content;
+        const accepted = Array.isArray(content) && content.length === 1 &&
+          content[0]?.type === "text" && content[0].text === wireText;
+        if (accepted) return finish({state: "accepted", route: "native-sendPrompt",
+          receipt: {state: "accepted", stage: "native_host", native_id: admission}});
+      } catch (_) {
+        // Only bounded reads may repeat. No failure can resubmit the prompt.
+      }
+    }
+    return finish({state: "uncertain", route: "native-sendPrompt"});
+  } finally {
+    // Await native transport shutdown before process.exit closes libuv handles.
+    await sdk.close();
   }
-  return {state: "uncertain", route: "native-sendPrompt"};
 }
 
 main().then(
@@ -176,7 +276,7 @@ main().then(
   (error) => {
     console.log(JSON.stringify({
       event: "error",
-      state: sending && error.notSent !== true ? "uncertain" : "not_sent",
+      state: creationSubmitted || sending && error.notSent !== true ? "uncertain" : "not_sent",
       error: String(error.message).slice(0, 240),
     }));
     process.exit(1);

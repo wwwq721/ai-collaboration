@@ -1,4 +1,6 @@
 """Routing and receipt checks without either real AI or network access."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -39,7 +42,8 @@ class RoutingTests(unittest.TestCase):
 
     def test_only_two_user_fields_and_correct_target(self):
         text = "中文\n引号\" ' $() ` %PATH%"
-        with mock.patch.object(send, "invoke", return_value={"state": "accepted", "turn_id": "private"}) as api:
+        with mock.patch.object(send, "invoke", return_value={"state": "accepted", "turn_id": "private"}) as api, \
+             mock.patch.object(send, "check", side_effect=AssertionError("diagnosis is not a send gate")):
             result = send.run({"to": "workbuddy", "text": text}, self.root)
         self.assertEqual(result, {"state": "accepted", "to": "WorkBuddy"})
         args = api.call_args.args
@@ -47,6 +51,7 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(args[3].endswith(text))
         self.assertIn("回信给 Codex", args[3])
         self.assertEqual(api.call_args.kwargs["source"], "Codex")
+        self.assertEqual(api.call_args.kwargs["root"], self.root)
         api.assert_called_once()
 
     def test_workbuddy_host_identity_needs_no_from_field(self):
@@ -97,6 +102,233 @@ class RoutingTests(unittest.TestCase):
         api.assert_called_once()
 
 
+class DependencyDiagnosticTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.python = self.root / "native-python.exe"
+        self.python.write_bytes(b"fictional executable; never launched")
+        self.local = {"device_id": "fictional-pc", "python": str(self.python)}
+
+    def check(self, software=None, environ=None):
+        return send.check(self.local, software, root=self.root, environ={} if environ is None else environ)
+
+    def workbuddy(self):
+        install = self.root / "fictional-workbuddy"
+        resources = install / "resources/app.asar.unpacked/resources"
+        for name in ("extensions/edge-sync/server/index.cjs",
+                     "plugins/workbuddy-builtin/skills/library/workbuddy_ipc/__init__.py"):
+            path = resources / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("public fixture", encoding="utf8")
+        node = self.root / "node.exe"
+        node.write_bytes(b"fictional executable; never launched")
+        config = self.root / "fictional-config"
+        config.mkdir()
+        self.local.update(node=str(node), workbuddy_install=str(install), workbuddy_config=str(config))
+
+    def sdk(self):
+        python = self.root / (".a2a-env/Scripts/python.exe" if os.name == "nt" else ".a2a-env/bin/python")
+        python.parent.mkdir(parents=True)
+        python.write_bytes(b"fictional executable; never launched")
+        return python
+
+    def test_codex_only_does_not_require_node_or_workbuddy(self):
+        with mock.patch.object(send.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as probe:
+            result = self.check("codex")
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(set(result["checks"]["dependencies"]["items"]), {"python", "native_python", "pywin32"})
+        self.assertEqual(probe.call_args.args[0][0], str(self.python))
+        for stream in ("stdin", "stdout", "stderr"):
+            self.assertEqual(probe.call_args.kwargs[stream], subprocess.DEVNULL)
+
+    def test_workbuddy_only_does_not_probe_pywin32(self):
+        self.workbuddy()
+        with mock.patch.object(send.subprocess, "run", side_effect=AssertionError("not a Codex check")):
+            result = self.check("workbuddy")
+        self.assertEqual(result["state"], "ready")
+        self.assertNotIn("pywin32", result["checks"]["dependencies"]["items"])
+
+    def test_workbuddy_needs_both_public_interfaces_and_configured_node(self):
+        self.workbuddy()
+        Path(self.local["node"]).unlink()
+        sdk = Path(self.local["workbuddy_install"]) / "resources/app.asar.unpacked/resources/extensions/edge-sync/server/index.cjs"
+        sdk.unlink()
+        with mock.patch.object(send.shutil, "which", return_value="/fictional/bin/node"), \
+             mock.patch.object(send.subprocess, "run") as execute:
+            result = self.check("workbuddy")
+        dependencies = result["checks"]["dependencies"]
+        self.assertEqual(result["state"], "not_ready")
+        self.assertFalse(dependencies["items"]["node"])
+        self.assertFalse(dependencies["items"]["workbuddy_sdk"])
+        self.assertEqual(dependencies["discovered"], {"node": "/fictional/bin/node"})
+        execute.assert_not_called()
+
+    def test_minis_checks_its_own_cli_without_desktop_dependencies(self):
+        self.local = {"device_id": "fictional-phone", "platform": "minis"}
+        with mock.patch.object(send.shutil, "which", side_effect=lambda name: "/fictional/" + name), \
+             mock.patch.object(send.subprocess, "run") as execute:
+            result = self.check("minis")
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(set(result["checks"]["dependencies"]["items"]),
+                         {"python", "minis-scheduled", "minis-sessions-cli"})
+        execute.assert_not_called()
+
+    def test_no_or_ambiguous_hint_checks_only_common_entry(self):
+        for environ in ({}, {"CODEX_THREAD_ID": "cx", "CODEBUDDY_SESSION_ID": "wb"},
+                        {"CODEX_THREAD_ID": "invalid\nidentity"}):
+            with self.subTest(environ=environ), mock.patch.object(send.subprocess, "run") as execute:
+                result = self.check(environ=environ)
+            self.assertIsNone(result["software"])
+            self.assertEqual(result["selection"], "common")
+            self.assertEqual(result["checks"]["dependencies"]["items"], {"python": True})
+            execute.assert_not_called()
+
+    def test_hint_does_not_authenticate_or_register_a_chat(self):
+        environ = {"CODEX_THREAD_ID": "never-registered-chat"}
+        with mock.patch.object(send.subprocess, "run", return_value=SimpleNamespace(returncode=0)), \
+             mock.patch("host_adapters.get_adapter", side_effect=AssertionError("no live host")), \
+             mock.patch.object(send, "sender_at", side_effect=AssertionError("no source authentication")):
+            result = self.check(environ=environ)
+        self.assertEqual(result["software"], "codex")
+        self.assertEqual(result["selection"], "host_hint")
+        self.assertNotIn("never-registered-chat", json.dumps(result))
+        self.assertEqual(environ, {"CODEX_THREAD_ID": "never-registered-chat"})
+
+    def test_dependency_success_does_not_claim_live_connection_or_delivery(self):
+        with mock.patch.object(send.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            result = self.check("codex")
+        for name in ("connection", "conversation", "admission"):
+            self.assertEqual(result["checks"][name], {"state": "not_checked"})
+        self.assertEqual(result["scope"], "dependencies")
+        self.assertIsNone(result["software_version"])
+
+    def test_sdk_entry_uses_its_interpreter_without_remote_host_requirements(self):
+        sdk_python = self.sdk()
+        self.local.pop("python")
+        with mock.patch.object(send.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as probe:
+            result = self.check("a2a")
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(probe.call_args.args[0][0], str(sdk_python))
+        self.assertEqual(set(result["checks"]["dependencies"]["items"]), {"python", "a2a_python", "a2a_sdk"})
+
+    def test_message_entry_also_reports_missing_required_sdk(self):
+        self.local["a2a"] = {"native_chat_protocol": 2}
+        result = self.check()
+        self.assertEqual(result["state"], "not_ready")
+        items = result["checks"]["dependencies"]["items"]
+        self.assertFalse(items["a2a_python"])
+        self.assertIsNone(items["a2a_sdk"])
+        self.assertNotIn("node", items)
+
+    def test_fresh_check_observes_dependency_and_runtime_changes_without_storage(self):
+        before = sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*"))
+        with mock.patch.object(send.subprocess, "run", return_value=SimpleNamespace(returncode=0)), \
+             mock.patch.object(send.platform, "python_version", return_value="fictional-v1"):
+            first = self.check("codex")
+        self.assertEqual(sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*")), before)
+        self.python.unlink()
+        with mock.patch.object(send.subprocess, "run") as probe, \
+             mock.patch.object(send.platform, "python_version", return_value="fictional-v2"):
+            second = self.check("codex")
+        self.assertEqual(first["state"], "ready")
+        self.assertEqual(second["state"], "not_ready")
+        self.assertNotEqual(first["python_version"], second["python_version"])
+        probe.assert_not_called()
+
+    def test_interpreter_failure_or_timeout_is_reported_without_process_output(self):
+        for outcome in (SimpleNamespace(returncode=1), subprocess.TimeoutExpired("fictional-python", 10)):
+            kwargs = {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
+            with self.subTest(outcome=type(outcome).__name__), mock.patch.object(send.subprocess, "run", **kwargs):
+                result = self.check("codex")
+            self.assertEqual(result["state"], "not_ready")
+            self.assertEqual(result["error"], "依赖不可用：pywin32")
+
+    def test_dependency_probe_does_not_import_calling_project_or_pythonpath(self):
+        marker = self.root / "must-not-run"
+        module = self.root / "collaboration_project_canary_1116.py"
+        module.write_text("from pathlib import Path\nPath(" + repr(str(marker)) + ").write_text('executed')\n",
+                          encoding="utf8")
+        previous = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with mock.patch.dict(os.environ, {"PYTHONPATH": str(self.root)}):
+                available = send._python_has_modules(sys.executable, ("collaboration_project_canary_1116",))
+        finally:
+            os.chdir(previous)
+        self.assertFalse(available)
+        self.assertFalse(marker.exists())
+
+    def test_future_software_can_offer_optional_dependency_hook(self):
+        adapter = SimpleNamespace(check_dependencies=mock.Mock(return_value={"future_cli": True}))
+        with mock.patch.object(send, "NATIVE_SOFTWARE", send.NATIVE_SOFTWARE | {"future-app"}), \
+             mock.patch("host_adapters.get_adapter", return_value=adapter) as factory:
+            result = self.check("future-app")
+        self.assertEqual(result["state"], "ready")
+        self.assertTrue(result["checks"]["dependencies"]["items"]["future_cli"])
+        factory.assert_called_once_with(self.local, "future-app", root=self.root)
+        adapter.check_dependencies.assert_called_once_with()
+
+    def test_software_without_dependency_diagnostic_is_unknown_not_blocked(self):
+        with mock.patch("host_adapters.get_adapter") as factory:
+            result = self.check("future-remote-app")
+        self.assertEqual(result["state"], "checked")
+        self.assertEqual(result["checks"]["dependencies"]["state"], "unknown")
+        factory.assert_not_called()
+
+    def test_future_dependency_hook_error_never_exposes_its_message(self):
+        adapter = SimpleNamespace(check_dependencies=mock.Mock(side_effect=send.BridgeError("fictional-private-detail")))
+        with mock.patch.object(send, "NATIVE_SOFTWARE", send.NATIVE_SOFTWARE | {"future-app"}), \
+             mock.patch("host_adapters.get_adapter", return_value=adapter):
+            with self.assertRaises(send.BridgeError) as caught:
+                self.check("future-app")
+        self.assertNotIn("fictional-private-detail", str(caught.exception))
+        self.assertIn("BridgeError", str(caught.exception))
+
+    def test_check_cli_keeps_layer_report_and_returns_nonzero_for_missing_dependency(self):
+        result = self.check("workbuddy")
+        with mock.patch.object(send, "run", return_value=result) as run, \
+             mock.patch.object(sys, "argv", ["send.py", "--check", "--software", "workbuddy"]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            code = send.main()
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(output.getvalue()), result)
+        self.assertEqual(run.call_args.args[0]["software"], "workbuddy")
+        self.assertEqual(run.call_args.args[0]["mode"], "check")
+
+    def test_explicit_software_does_not_override_send_identity(self):
+        with mock.patch.object(send, "load_config", return_value=(self.local, {})), \
+             mock.patch.object(send, "invoke") as invoke:
+            with self.assertRaisesRegex(send.BridgeError, "仅用于依赖诊断"):
+                send.run({"software": "workbuddy", "to": "other", "text": "body"}, self.root)
+        invoke.assert_not_called()
+
+    def test_check_never_consults_historical_status_and_accepts_no_message(self):
+        with mock.patch.object(send, "load_config", return_value=(self.local, {})), \
+             mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("a2a_transport.invoke", return_value={"state": "accepted"}) as transport:
+            result = send.run({"mode": "check"}, self.root)
+            with self.assertRaisesRegex(send.BridgeError, "不接收聊天或正文"):
+                send.run({"mode": "check", "to": "a-chat", "text": "body"}, self.root)
+        self.assertEqual(result["checks"]["admission"]["state"], "not_checked")
+        transport.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "PowerShell requires Windows")
+    def test_setup_check_forwards_scope_without_unconditional_node(self):
+        shutil.copyfile(SCRIPTS.parent / "setup.ps1", self.root / "setup.ps1")
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/send.py").write_text(
+            "import json,sys\nprint(json.dumps({'args':sys.argv[1:]}))\n", encoding="utf8")
+        (self.root / "local.json").write_text(json.dumps({"python": sys.executable}), encoding="utf8")
+        process = subprocess.run(
+            [shutil.which("powershell.exe"), "-NoProfile", "-File", str(self.root / "setup.ps1"),
+             "-Mode", "Check", "-Software", "codex"],
+            capture_output=True, text=True, encoding="utf8", timeout=20)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(json.loads(process.stdout), {"args": ["--check", "--software", "codex"]})
+
+
 class ReceiptTests(unittest.TestCase):
     def test_malformed_or_duplicate_native_receipt_is_uncertain(self):
         for output in ('{"event":broken', "", '{"event":"result","result":{}}\n' * 2):
@@ -112,7 +344,7 @@ class ReceiptTests(unittest.TestCase):
             fake = root / "fake-sdk.cjs"
             fake.write_text(
                 "function init_lib() {}\n"
-                "const lib_exports={handshake:async()=>({sdk:{request:async(ch,cmd)=>{"
+                "const lib_exports={handshake:async()=>({sdk:{close:async()=>{},request:async(ch,cmd)=>{"
                 "if(cmd.type.endsWith(':get'))return {payload:{success:true,result:{info:{id:'wb',state:'idle'}}}};"
                 "require('fs').appendFileSync(" + json.dumps(str(counter)) + ",'sent\\n');"
                 "return {payload:{success:false,error:'rejected'}};"
@@ -220,6 +452,14 @@ class CodexIdleRaceTests(unittest.TestCase):
             self.invoke(5)
         self.assertEqual(caught.exception.state, "uncertain")
         self.assertEqual(self.sleeps, [])
+        self.client.request.assert_called_once()
+
+    def test_path_recording_failure_does_not_change_admission_or_resend(self):
+        self.states("idle", "idle")
+        self.client.server_executable = mock.Mock(return_value=sys.executable)
+        with mock.patch("host_registry.record_software_path", side_effect=OSError("fictional metadata failure")):
+            result = self.invoke(0)
+        self.assertEqual(result["state"], "accepted")
         self.client.request.assert_called_once()
 
 

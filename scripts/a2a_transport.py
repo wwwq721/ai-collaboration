@@ -9,13 +9,14 @@ _NO_SENDER_CONTEXT = object()
 
 
 def invoke(root, local, peer, mode, text="", source="", message_id=None, origin=None, wait_idle=0, message_mode=False,
-           *, sender_context=_NO_SENDER_CONTEXT):
+           *, sender_context=_NO_SENDER_CONTEXT, delivery=None):
     launch_options = {}
     if sender_context is not _NO_SENDER_CONTEXT:
         from send import _SENDER_IDENTITY_KEYS, _sender_environment
+        from host_registry import identity_keys
         context = _sender_environment(sender_context)
         child_env = {key: value for key, value in os.environ.items()
-                     if key.upper() not in _SENDER_IDENTITY_KEYS}
+                     if key.upper() not in identity_keys()}
         child_env.update(context)
         launch_options["env"] = child_env
     root = Path(root)
@@ -43,6 +44,7 @@ def invoke(root, local, peer, mode, text="", source="", message_id=None, origin=
         "local": local, "origin": origin,
         "background": bool(origin and mode == "send"),
         "message_mode": bool(message_mode),
+        **({"delivery": delivery} if delivery is not None else {}),
     }
     try:
         process = subprocess.run(

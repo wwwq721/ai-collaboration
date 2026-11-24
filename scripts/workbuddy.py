@@ -4,9 +4,12 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import uuid
+
+import chat_address
 
 
 class BridgeError(RuntimeError):
@@ -33,22 +36,20 @@ def parse_native_output(stdout):
     return event["result"]
 
 
-def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None):
-    from delivery_ticket import managed_pc
-    guarded = (managed_pc(local) or local.get("a2a", {}).get("message_delivery") is True) and mode == "send"
-    if guarded and (not isinstance(permit, dict) or not isinstance(permit.get("ticket"), str)):
-        raise BridgeError("原生投递需要后台签发的一次性许可")
-    install = Path(local["workbuddy_install"])
-    sdk_file = install / "resources/app.asar.unpacked/resources/extensions/edge-sync/server/index.cjs"
-    library = install / "resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library"
-    if not sdk_file.is_file() or not (library / "workbuddy_ipc/__init__.py").is_file():
-        raise BridgeError("WorkBuddy 安装路径或内置接口不匹配，请重新检查本机配置")
-    os.environ["WORKBUDDY_CONFIG_DIR"] = local["workbuddy_config"]
-    sys.path.insert(0, str(library))
-    ipc = importlib.import_module("workbuddy_ipc")
-    target = peer["native_device_id"]
-    user_id = peer["account_id"]
-    client_id = str(uuid.uuid4())
+def _host_device_id(config_dir):
+    # The installed WorkBuddy profile owns this identifier.
+    try:
+        with (Path(config_dir) / "device-id").open(encoding="utf-8-sig") as device_file:
+            device_id = device_file.read(257).strip()
+    except (OSError, ValueError) as error:
+        raise BridgeError("WorkBuddy 未提供本机设备标识，请检查软件是否已启动") from error
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", device_id):
+        raise BridgeError("WorkBuddy 本机设备标识格式不受支持")
+    return device_id
+
+
+def _host_routes(ipc, host_device):
+    routes = []
     with ipc.connect(client_id="ai-collaboration", client_kind="cli") as client:
         pipe = client.get_pipe("wb.request")
 
@@ -59,50 +60,51 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
             response = pipe.invoke("http.fetch", request, timeout=30)
             result = json.loads(base64.b64decode(response["body_b64"]))
             if response["status"] != 200 or result.get("code") != 0:
-                raise BridgeError("WorkBuddy 授权接口拒绝请求，请检查登录和当前账号")
+                raise BridgeError("WorkBuddy 授权接口拒绝请求，请检查软件登录状态")
             return result["data"]
 
         accounts = fetch("GET", "/console/accounts")["accounts"]
-        if not any(account.get("uid") == user_id for account in accounts):
-            raise BridgeError("目标账号与当前登录不匹配，未发信")
+        user_ids = list(dict.fromkeys(account["uid"] for account in accounts
+                                      if isinstance(account.get("uid"), str) and account["uid"]))
+        if not user_ids:
+            raise BridgeError("WorkBuddy 当前没有可用的登录账号")
         devices = fetch("GET", "/console/as/conversation-sync/devices/online")["devices"]
-        matches = [device for device in devices if device.get("deviceId") == target]
+        matches = [device for device in devices if isinstance(device.get("deviceId"), str)
+                   and device["deviceId"].casefold() == host_device.casefold()]
         if len(matches) != 1 or not matches[0].get("onlineFlag") or matches[0].get("remoteViewFlag") != 1:
-            raise BridgeError("目标 WorkBuddy 设备离线或既有远程通道不可用")
-        credentials = fetch("POST", "/edge-cloud/credentials", {
-            "userId": user_id,
-            "deviceId": client_id,
-            "clientType": "desktop",
-            "deviceName": "AI collaboration",
-            "useDefaultScopes": True,
-            "scopes": ["executor:" + target],
-            "chSdkVersion": matches[0].get("chSdkVersion") or "2.3.1",
-            "appVersion": matches[0].get("appVersion") or "5.9.3",
-        })
-    request = {
-        "sdkFile": str(sdk_file),
-        "credentials": credentials,
-        "clientId": client_id,
-        "userId": user_id,
-        "deviceId": target,
-        "conversationId": peer["conversation_id"],
-        "mode": mode,
-        "text": text,
-        "messageId": message_id,
-        "confirmDelivery": local.get("a2a", {}).get("message_delivery") is True,
-        "waitIdle": wait_idle,
-    }
-    if guarded:
-        from host_adapters import ChatRef
-        port = local.get("a2a", {}).get("port", 8788)
-        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-            raise BridgeError("本机协作服务端口无效")
-        request.update(managed=True, permit=permit, target=ChatRef.from_peer(peer).to_dict(), consumePort=port)
+            raise BridgeError("本机 WorkBuddy 离线或既有远程通道不可用")
+        device = matches[0]
+        target = device["deviceId"]
+        for user_id in user_ids:
+            client_id = str(uuid.uuid4())
+            try:
+                credentials = fetch("POST", "/edge-cloud/credentials", {
+                    "userId": user_id,
+                    "deviceId": client_id,
+                    "clientType": "desktop",
+                    "deviceName": "AI collaboration",
+                    "useDefaultScopes": True,
+                    "scopes": ["executor:" + target],
+                    "chSdkVersion": device.get("chSdkVersion") or "2.3.1",
+                    "appVersion": device.get("appVersion") or "5.9.3",
+                })
+            except BridgeError:
+                if len(user_ids) == 1:
+                    raise
+                continue
+            routes.append({"deviceId": target, "clientId": client_id, "userId": user_id,
+                           "credentials": credentials})
+    if not routes:
+        raise BridgeError("WorkBuddy 当前登录暂未建立本机连接")
+    return routes
+
+
+def _run_native(local, request):
     try:
         process = subprocess.run(
             [local["node"], str(Path(__file__).with_name("workbuddy_sync.cjs"))],
             input=json.dumps(request), capture_output=True, text=True,
-            encoding="utf-8", timeout=max(90, wait_idle + 100),
+            encoding="utf-8", timeout=max(90, request["waitIdle"] + 100),
         )
     except subprocess.TimeoutExpired as error:
         raise BridgeError("原生接口超时，先核对原聊天，未自动重发", "uncertain") from error
@@ -110,3 +112,130 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
     if process.returncode:
         raise BridgeError("原生接口异常退出，请先核对原聊天", "uncertain")
     return result
+
+
+def _route_operation(local, request, routes):
+    if len(routes) == 1:
+        return _run_native(local, {**request, **routes[0]})
+    mode = request["mode"]
+    if mode == "create_chat":
+        raise BridgeError("WorkBuddy 未明确新聊天使用的账号，未创建")
+    listing = mode == "find_chats"
+    probe = {key: request[key] for key in ("sdkFile", "conversationId")}
+    probe.update(mode="find_chats" if listing else "status", waitIdle=0)
+    if listing:
+        probe["query"] = request["query"]
+    verified = []
+    for route in routes:
+        try:
+            report = _run_native(local, {**probe, **route})
+        except BridgeError:
+            # A read-only probe may fail on an account that cannot see the chat.
+            continue
+        if listing:
+            valid = isinstance(report.get("chats"), list)
+        else:
+            state = report.get("state")
+            valid = isinstance(state, str) and bool(state) and state not in {"not_sent", "uncertain"}
+        if valid:
+            verified.append((route, report))
+    if not verified:
+        raise BridgeError("WorkBuddy 当前登录未能核验目标原聊天或目录")
+    if listing:
+        return {"chats": [chat for _, result in verified for chat in result["chats"]],
+                "complete": len(verified) == len(routes) and all(
+                    result.get("complete") is True for _, result in verified)}
+    if len(verified) != 1:
+        raise BridgeError("WorkBuddy 多个账号返回同一原聊天，无法唯一核验")
+    route, result = verified[0]
+    if mode == "status":
+        return result
+    # Only the matching account receives the payload and the one-use permit.
+    return _run_native(local, {**request, **route})
+
+
+def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None, query=""):
+    from delivery_ticket import managed_pc
+    if mode not in {"send", "status", "find_chats", "create_chat"}:
+        raise BridgeError("WorkBuddy 不支持该原生操作")
+    creating = mode == "create_chat"
+    permit_creates = isinstance(permit, dict) and permit.get("operation") == "create_chat"
+    if creating != permit_creates:
+        raise BridgeError("新建原聊天须使用创建专用操作与一次性许可")
+    if creating:
+        from host_adapters import ChatRef
+        if (local.get("platform") == "minis" or not chat_address.enabled(local)
+                or ChatRef.from_peer(peer).device_id != local.get("device_id")
+                or peer.get("software") != "workbuddy"
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", peer.get("conversation_id", ""))
+                or not isinstance(message_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,200}", message_id)):
+            raise BridgeError("WorkBuddy 新建需要本设备 v2 原生地址与有效的预分配编号")
+        from message_delivery import encode_payload
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError) as error:
+            raise BridgeError("新建原聊天的首条业务消息格式不正确") from error
+        encode_payload(payload)
+    if mode == "find_chats" and (not isinstance(query, str) or len(query) > 200):
+        raise BridgeError("聊天标题查询须为不超过 200 字的文字")
+    guarded = creating or local.get("platform") != "minis" and mode == "send" and (
+        managed_pc(local) or local.get("a2a", {}).get("message_delivery") is True
+        or chat_address.enabled(local))
+    if guarded and (not isinstance(permit, dict) or not isinstance(permit.get("ticket"), str)):
+        raise BridgeError("原生投递需要后台签发的一次性许可")
+    install = Path(local["workbuddy_install"])
+    sdk_file = install / "resources/app.asar.unpacked/resources/extensions/edge-sync/server/index.cjs"
+    library = install / "resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library"
+    if not sdk_file.is_file() or not (library / "workbuddy_ipc/__init__.py").is_file():
+        raise BridgeError("WorkBuddy 安装路径或内置接口不匹配，请重新检查本机配置")
+    config_dir = local["workbuddy_config"]
+    os.environ["WORKBUDDY_CONFIG_DIR"] = config_dir
+    sys.path.insert(0, str(library))
+    ipc = importlib.import_module("workbuddy_ipc")
+    routes = _host_routes(ipc, _host_device_id(config_dir))
+    request = {
+        "sdkFile": str(sdk_file),
+        "conversationId": peer.get("conversation_id"),
+        "mode": mode,
+        "text": text,
+        "messageId": message_id,
+        "confirmDelivery": (local.get("a2a", {}).get("message_delivery") is True
+                            or chat_address.enabled(local)),
+        "waitIdle": wait_idle,
+    }
+    if mode == "find_chats":
+        request["query"] = query
+    if guarded:
+        from host_adapters import ChatRef
+        port = local.get("a2a", {}).get("port", 8788)
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise BridgeError("本机协作服务端口无效")
+        request.update(managed=True, permit=permit, target=ChatRef.from_peer(peer).to_dict(), consumePort=port)
+    return _route_operation(local, request, routes)
+
+
+def find_chats(local, query=""):
+    """Use the native paginated catalog; never call requests/inputHistory."""
+    try:
+        result = invoke(local, {}, "find_chats", query=query)
+    except BridgeError as error:
+        raise BridgeError("WorkBuddy 原生聊天目录未获确认") from error
+    if (not isinstance(result.get("chats"), list)
+            or not isinstance(result.get("complete"), bool)):
+        raise BridgeError("WorkBuddy 原生聊天目录格式不受支持")
+    from host_adapters import ChatRef
+    chats = []
+    seen = set()
+    for item in result["chats"]:
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+            raise BridgeError("WorkBuddy 原生聊天目录条目格式不受支持")
+        ref = ChatRef(local["device_id"], "workbuddy", item.get("id"))
+        if ref.conversation_id in seen:
+            continue
+        seen.add(ref.conversation_id)
+        if query.casefold() in item["title"].casefold():
+            chats.append({**ref.to_dict(), "title": item["title"]})
+    directory = {"chats": chats, "complete": result["complete"]}
+    if result["complete"] is False:
+        directory["reason"] = "WorkBuddy 原生目录报告部分结果或分页未能完整结束，明确编号可单独核验"
+    return directory

@@ -12,7 +12,7 @@ import unittest
 import urllib.request
 
 FIXTURE = r'''
-import argparse,json,threading
+import argparse,json,os,threading
 from http.server import BaseHTTPRequestHandler,HTTPServer
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('--root');p.add_argument('--instance');a=p.parse_args()
@@ -23,7 +23,7 @@ class Handler(BaseHTTPRequestHandler):
         body=json.dumps(data).encode();self.send_response(200)
         self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
     def do_GET(self):
-        self.respond({'service':'ai-collaboration-a2a','instance':a.instance,'agents':['fixture']})
+        self.respond({'service':'ai-collaboration-a2a','instance':a.instance,'agents':['fixture'],'pid':os.getpid()})
     def do_POST(self):
         self.rfile.read(int(self.headers['Content-Length']));self.respond({'state':'stopping'})
         threading.Thread(target=self.server.shutdown,daemon=True).start()
@@ -75,9 +75,14 @@ class ManagerTests(unittest.TestCase):
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     replies = list(pool.map(run, ["Start", "Start"]))
                 self.assertEqual([r["state"] for r in replies], ["running", "running"])
-                self.assertEqual(run("Status")["state"], "running")
+                status = run("Status")
+                self.assertEqual(status["state"], "running")
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as response:
+                    self.assertEqual(status["pid"], json.load(response)["pid"])
+                recorded = json.loads((root / "runtime/a2a-service.json").read_text(encoding="utf8"))
+                self.assertEqual(status.get("launcher_pid", status["pid"]), recorded["pid"])
                 self.assertEqual(run("Stop")["state"], "stopped")
-                self.assertEqual(run("Status")["state"], "stopped")
+                self.assertEqual(run("Status"), {"state": "stopped"})
                 self.assertFalse((root / "runtime/a2a-service.json").exists())
             finally:
                 emergency_stop()

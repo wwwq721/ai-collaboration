@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import logging
+import os
 from pathlib import Path
 import platform
 import re
@@ -111,9 +112,18 @@ class A2ATests(unittest.IsolatedAsyncioTestCase):
         self.fail("task never reached a terminal state")
 
     async def test_health_unauthenticated_but_agent_card_requires_token(self):
+        local_token = "l" * 40
+        self.local["a2a"]["tokens"]["local"] = local_token
+        self.save()
         async with self.app_context() as app:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8788") as http:
-                self.assertEqual((await http.get("/health")).status_code, 200)
+                health = await http.get("/health")
+                self.assertEqual(health.status_code, 200)
+                self.assertNotIn("pid", health.json())
+                peer_health = await http.get("/health", headers={"Authorization": "Bearer " + TOKEN_A})
+                self.assertNotIn("pid", peer_health.json())
+                local_health = await http.get("/health", headers={"Authorization": "Bearer " + local_token})
+                self.assertEqual(local_health.json()["pid"], os.getpid())
                 self.assertEqual((await http.get("/agents/Codex/.well-known/agent-card.json")).status_code, 401)
             async with self.client(app) as sdk:
                 self.assertIsNotNone(sdk)

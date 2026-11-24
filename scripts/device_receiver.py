@@ -1,7 +1,10 @@
 """Phone-side HTTPS long-poll receiver for A2A deliveries."""
 import argparse
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ipaddress
+import inspect
 import json
 import math
 import os
@@ -9,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -185,6 +189,9 @@ class Receiver:
                  instance=None):
         self.root = Path(root)
         self.local = local if local is not None else _read_json(self.root / "local.json")
+        from a2a_state import Limits
+        self.limits = Limits.from_local(self.local)
+        self.native_v2 = self.limits.native_v2
         if peers is None:
             book = _read_json(self.root / "peers.json")
             peers = book.get("peers", {}) if book.get("version") == 1 else {}
@@ -212,6 +219,9 @@ class Receiver:
         self.db_path = self.root / "runtime" / "device-receipts.db"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._last_maintenance = None
+        self._last_control_maintenance = None
+        self._processing = set()
+        self._processing_lock = threading.Lock()
         with self._db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS receipts (
                 delivery_id TEXT PRIMARY KEY, state TEXT NOT NULL,
@@ -228,10 +238,16 @@ class Receiver:
                 ("cleanup_done", "INTEGER NOT NULL DEFAULT 0"),
                 ("mode", "TEXT NOT NULL DEFAULT 'legacy'"), ("receipt", "TEXT"),
                 ("ack_expired", "INTEGER NOT NULL DEFAULT 0"),
+                ("operation", "TEXT NOT NULL DEFAULT 'deliver'"),
             ):
                 if name not in columns:
                     db.execute("ALTER TABLE receipts ADD COLUMN " + name + " " + definition)
             db.execute("CREATE INDEX IF NOT EXISTS receipts_created ON receipts(created)")
+            db.execute("""CREATE TABLE IF NOT EXISTS control_receipts (
+                control_id TEXT PRIMARY KEY, operation TEXT NOT NULL,
+                state TEXT NOT NULL, result TEXT, created REAL NOT NULL,
+                expires_at REAL NOT NULL, acked INTEGER NOT NULL DEFAULT 0
+            )""")
 
     @contextmanager
     def _db(self):
@@ -324,7 +340,11 @@ class Receiver:
     def poll(self, wait=25):
         if isinstance(wait, bool) or not isinstance(wait, int) or not 0 <= wait <= 25:
             raise BridgeError("长轮询等待秒数须在 0 到 25 之间")
-        return self._request("GET", "/next?" + urlencode({"wait": wait, "policy": 2, "message_version": 1}), timeout=wait + 10)
+        parameters = {"wait": wait, "policy": 2, "message_version": 1}
+        if self.native_v2:
+            parameters["native_chat_protocol"] = 2
+            parameters["wait_delivery"] = 1
+        return self._request("GET", "/next?" + urlencode(parameters), timeout=wait + 10)
 
     def _receipt(self, delivery_id):
         with self._db() as db:
@@ -346,18 +366,27 @@ class Receiver:
         if isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or not math.isfinite(expiry):
             expiry = None
         with self._db() as db:
-            count = db.execute("SELECT count(*) FROM receipts").fetchone()[0]
-            if count >= MAX_RECEIPTS:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM receipts WHERE delivery_id=?", (delivery_id,)).fetchone():
                 return False
+            count = db.execute("SELECT count(*) FROM receipts").fetchone()[0]
+            if not self.native_v2 and count >= MAX_RECEIPTS:
+                return False
+            from a2a_state import stored_bytes
+            self.limits.check_storage(db, self.db_path.parent, stored_bytes(
+                delivery_id, delivery.get("reply_to"), delivery.get("peer"), delivery.get("conversation_id")))
             db.execute("""INSERT OR IGNORE INTO receipts(
-                delivery_id,state,created,updated,acked,reply_to,peer,conversation_id,expires_at,mode
-            ) VALUES(?,?,?,?,0,?,?,?,?,?)""",
+                delivery_id,state,created,updated,acked,reply_to,peer,conversation_id,expires_at,mode,operation
+            ) VALUES(?,?,?,?,0,?,?,?,?,?,?)""",
                        (delivery_id, state, now, now,
                         delivery.get("reply_to") if isinstance(delivery.get("reply_to"), str) else None,
                         delivery.get("peer") if isinstance(delivery.get("peer"), str) else None,
                         delivery.get("conversation_id") if isinstance(delivery.get("conversation_id"), str) else None,
-                        expiry, "message" if delivery.get("mode") == "message" else "legacy"))
-            return db.execute("SELECT changes()").fetchone()[0] == 1
+                        expiry, "message" if delivery.get("mode") == "message" else "legacy",
+                        delivery.get("operation", "deliver") if isinstance(delivery.get("operation", "deliver"), str) else "invalid"))
+            inserted = db.execute("SELECT changes()").fetchone()[0] == 1
+            self.limits.check_storage(db, self.db_path.parent)
+            return inserted
 
     def _ack(self, delivery_id, state, task_id=None):
         payload = {"delivery_id": delivery_id, "state": state}
@@ -387,8 +416,66 @@ class Receiver:
                    and peer.get("enabled", True) is True]
         return matches[0] if len(matches) == 1 else None
 
+    @staticmethod
+    def _resolve_result(value):
+        """Use the public adapter contract from this synchronous worker."""
+        if not inspect.isawaitable(value):
+            return value
+
+        async def finish():
+            return await value
+        return asyncio.run(finish())
+
     def _invoke(self, peer, delivery):
         from delivery_ticket import managed
+        if self.native_v2 and delivery.get("mode") == "message":
+            from chat_address import ref_dict
+            from host_adapters import get_adapter
+            adapter = get_adapter(self.local, peer["software"], self.peers, self.root)
+            operation = delivery.get("operation", "deliver")
+            wait_idle = delivery.get("wait_idle", 0)
+            if operation == "create_chat":
+                if adapter.capabilities().get("create_chat_supported") is not True:
+                    raise BridgeError("目标软件尚不支持新建并返回可续接的聊天地址，未投递")
+            else:
+                verified = adapter.verify_target(peer["conversation_id"])
+                if not isinstance(verified, dict) or verified.get("exists") is not True or ref_dict(verified) != ref_dict(peer):
+                    raise BridgeError("目标原聊天未获本机适配器精确核验，未投递")
+            if wait_idle:
+                wait_for_idle = getattr(adapter, "wait_for_idle", None)
+                if self.deliver_callback or not callable(wait_for_idle):
+                    raise BridgeError("本机收件入口无法等待当前轮，未投递")
+                wait_seconds = min(wait_idle, delivery["expires_at"] - self.clock())
+                if wait_seconds <= 0:
+                    raise BridgeError("等待当前轮已超时，未投递")
+                self._resolve_result(wait_for_idle(peer["conversation_id"], wait_seconds))
+            try:
+                permission = self._request("POST", "/authorize", {"delivery_id": delivery["delivery_id"]}, timeout=15)
+            except BridgeError as error:
+                raise BridgeError("后台没有确认最终投递许可，未投递", "not_sent") from error
+            try:
+                if (permission.get("allowed") is not True
+                        or ref_dict(permission.get("source_ref")) != ref_dict(delivery["source_ref"])
+                        or ref_dict(permission.get("target_ref")) != ref_dict(delivery["target_ref"])
+                        or permission.get("operation", "deliver") != operation
+                        or type(permission.get("wait_idle", 0)) is not int
+                        or permission.get("wait_idle", 0) != wait_idle):
+                    raise ValueError("authorized identity mismatch")
+                validated, error = self._validate({**delivery, "source_ref": permission["source_ref"],
+                                                   "target_ref": permission["target_ref"]})
+                if error or ref_dict(validated[0]) != ref_dict(peer):
+                    raise ValueError("authorized delivery mismatch")
+            except (ValueError, TypeError, KeyError, BridgeError) as error:
+                raise BridgeError("后台最终许可与来信来源或目标不符，未投递", "not_sent") from error
+            if operation == "create_chat":
+                # A network authorization is not an opaque capability from a
+                # desktop's own local service. No adapter may silently replace
+                # a missing, safe remote creation path with an ordinary send.
+                raise BridgeError("网络收件器尚未接入安全的新建执行入口，未投递", "not_sent")
+            if self.deliver_callback:
+                return self._resolve_result(self.deliver_callback(self.local, peer, delivery["text"], delivery["delivery_id"]))
+            return self._resolve_result(adapter.deliver(peer["conversation_id"], delivery["text"],
+                                                        delivery["delivery_id"], source="A2A", wait_idle=0))
         if delivery.get("mode") == "message" or delivery.get("require_authorize") is True or managed(self.local):
             if peer.get("software") != "minis":
                 raise BridgeError("该手机适配器尚未核验安全排队能力，未投递")
@@ -423,6 +510,10 @@ class Receiver:
             from access_policy import chat_ref
             try:
                 payload = delivery.get("message")
+                wait_idle = delivery.get("wait_idle", 0)
+                if (type(wait_idle) is not int or not 0 <= wait_idle <= 600
+                        or wait_idle and (not self.native_v2 or delivery.get("operation", "deliver") != "deliver")):
+                    raise ValueError("invalid idle wait")
                 text = encode_payload(payload)
                 if len(payload["message"].encode("utf8")) > self.max_text_bytes:
                     raise ValueError("body limit")
@@ -432,11 +523,39 @@ class Receiver:
                            and peer.get("software") == payload["source"]
                            and peer.get("enabled", True) is True
                            and chat_ref(peer) == chat_ref(delivery.get("source_ref"))]
-                if len(sources) != 1:
-                    raise ValueError("source address not registered")
-                target = self._peer_for(delivery)
-                if target is None or chat_ref(target) != chat_ref(delivery.get("target_ref")):
-                    raise ValueError("wrong target")
+                if self.native_v2:
+                    from chat_address import from_address, peer_from_ref, ref_dict
+                    from host_adapters import NATIVE_SOFTWARE
+                    if delivery.get("operation", "deliver") not in {"deliver", "create_chat"}:
+                        raise ValueError("unknown native operation")
+                    source_ref, target_ref = ref_dict(delivery.get("source_ref")), ref_dict(delivery.get("target_ref"))
+                    if payload["source"] != source_ref["software"]:
+                        raise ValueError("wrong source software")
+                    source_label = payload["source_conversation"]
+                    if source_label.startswith("chat://"):
+                        if from_address(source_label) != source_ref:
+                            raise ValueError("wrong source address")
+                    elif len(sources) != 1:
+                        raise ValueError("source alias does not match its authenticated identity")
+                    if (target_ref["device_id"] != self.local["device_id"]
+                            or target_ref["software"] not in NATIVE_SOFTWARE
+                            or delivery.get("conversation_id") != target_ref["conversation_id"]):
+                        raise ValueError("wrong target")
+                    alias = delivery.get("peer")
+                    if isinstance(alias, str) and alias.startswith("chat://"):
+                        if from_address(alias) != target_ref:
+                            raise ValueError("wrong target address")
+                        target = peer_from_ref(target_ref)
+                    else:
+                        target = self._peer_for(delivery)
+                        if target is None or ref_dict(target) != target_ref:
+                            raise ValueError("target alias does not match its authenticated identity")
+                else:
+                    if len(sources) != 1:
+                        raise ValueError("source address not registered")
+                    target = self._peer_for(delivery)
+                    if target is None or chat_ref(target) != chat_ref(delivery.get("target_ref")):
+                        raise ValueError("wrong target")
             except (BridgeError, ValueError, TypeError, KeyError, UnicodeError):
                 return {**delivery, "delivery_id": delivery_id}, "not_sent"
             expiry = delivery.get("expires_at")
@@ -464,6 +583,20 @@ class Receiver:
         return (peer, {**delivery, "delivery_id": delivery_id}), None
 
     def process(self, delivery):
+        delivery_id = delivery.get("delivery_id") if isinstance(delivery, dict) else None
+        if not isinstance(delivery_id, str):
+            return self._process(delivery)
+        with self._processing_lock:
+            if delivery_id in self._processing:
+                return {"state": "waiting"}
+            self._processing.add(delivery_id)
+        try:
+            return self._process(delivery)
+        finally:
+            with self._processing_lock:
+                self._processing.discard(delivery_id)
+
+    def _process(self, delivery):
         validated, error_state = self._validate(delivery)
         raw_id = delivery.get("delivery_id") if isinstance(delivery, dict) else None
         try:
@@ -523,6 +656,76 @@ class Receiver:
             answer["receipt"] = json.loads(self._receipt(delivery_id)["receipt"])
         return answer
 
+    def _control_result(self, operation, data, result):
+        from device_queue import DeviceQueue
+        if operation == "capabilities" and isinstance(result, dict):
+            result = DeviceQueue.network_capabilities({**result, "network_create_chat_supported": False})
+        return DeviceQueue.control_response(operation, data, result, self.local["device_id"])
+
+    def _control_ack(self, control_id, operation, result):
+        reply = self._request("POST", "/control/result", {"control_id": control_id, "operation": operation,
+                                                         "result": result}, timeout=15)
+        if reply.get("state") != "accepted":
+            raise BridgeError("后台未确认设备查询结果")
+        with self._db() as db:
+            db.execute("UPDATE control_receipts SET acked=1 WHERE control_id=?", (control_id,))
+
+    def process_control(self, request):
+        from device_queue import DeviceQueue
+        from a2a_state import stored_bytes
+        if not self.native_v2 or not isinstance(request, dict) or request.get("state") != "control":
+            raise BridgeError("设备查询需要升级收件器至原生聊天协议v2")
+        try:
+            control_id = str(uuid.UUID(request.get("control_id")))
+            operation = request.get("operation")
+            data = DeviceQueue.control_data(operation, request.get("data"))
+            expiry = request.get("expires_at")
+            if (isinstance(expiry, bool) or not isinstance(expiry, (int, float))
+                    or not math.isfinite(expiry) or expiry <= self.clock()):
+                raise ValueError("expired control")
+        except (ValueError, TypeError, AttributeError) as error:
+            raise BridgeError("设备查询参数或期限无效") from error
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute("SELECT * FROM control_receipts WHERE control_id=?", (control_id,)).fetchone()
+            if old:
+                if old["operation"] != operation:
+                    raise BridgeError("设备查询编号与原操作冲突")
+                result = json.loads(old["result"]) if old["result"] else {"state": "not_sent", "error": "设备查询曾中断，请重新查询"}
+                if old["acked"]:
+                    return {"state": "control_done", "control_id": control_id}
+                if not old["result"]:
+                    db.execute("UPDATE control_receipts SET state='done',result=? WHERE control_id=?",
+                               (_json_bytes(result).decode("utf8"), control_id))
+            else:
+                self.limits.check_storage(db, self.db_path.parent, stored_bytes(control_id, operation))
+                db.execute("INSERT INTO control_receipts(control_id,operation,state,created,expires_at) "
+                           "VALUES(?,?,'dispatching',?,?)", (control_id, operation, self.clock(), expiry))
+                self.limits.check_storage(db, self.db_path.parent)
+                result = None
+        if result is None:
+            try:
+                from host_adapters import get_adapter
+                adapter = get_adapter(self.local, data["software"], self.peers, self.root)
+                if operation == "find_chats":
+                    result = adapter.find_chats(data["query"])
+                elif operation == "verify_target":
+                    result = adapter.verify_target(data["conversation_id"])
+                else:
+                    result = adapter.capabilities()
+                result = self._resolve_result(result)
+                result = self._control_result(operation, data, result)
+            except Exception:
+                result = {"state": "not_sent", "error": "设备目录或目标核验失败，请核对宿主及查询条件"}
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.limits.check_storage(db, self.db_path.parent, len(_json_bytes(result)))
+                db.execute("UPDATE control_receipts SET state='done',result=? WHERE control_id=?",
+                           (_json_bytes(result).decode("utf8"), control_id))
+                self.limits.check_storage(db, self.db_path.parent)
+        self._control_ack(control_id, operation, result)
+        return {"state": "control_done", "control_id": control_id}
+
     def _prune_receipts(self):
         now = self.clock()
         network = self.local.get("network", {})
@@ -545,6 +748,17 @@ class Receiver:
     def maintenance(self, force=False):
         """Retry durable ACKs and clean owned Minis follow-ups at most once/minute."""
         now_mono = time.monotonic()
+        if force or self._last_control_maintenance is None or now_mono - self._last_control_maintenance >= 1:
+            self._last_control_maintenance = now_mono
+            with self._db() as db:
+                db.execute("DELETE FROM control_receipts WHERE expires_at<?", (self.clock() - 60,))
+                controls = [dict(row) for row in db.execute(
+                    "SELECT * FROM control_receipts WHERE acked=0 AND result IS NOT NULL AND expires_at>?", (self.clock(),))]
+            for row in controls:
+                try:
+                    self._control_ack(row["control_id"], row["operation"], json.loads(row["result"]))
+                except BridgeError:
+                    pass
         if (not force and self._last_maintenance is not None
                 and now_mono - self._last_maintenance < MAINTENANCE_INTERVAL):
             return {"state": "skipped"}
@@ -561,6 +775,9 @@ class Receiver:
                 "SELECT * FROM receipts WHERE state='accepted' AND scheduled_task_id IS NOT NULL AND cleanup_done=0")]
         acked = 0
         for row in pending:
+            with self._processing_lock:
+                if row["delivery_id"] in self._processing:
+                    continue
             state = "uncertain" if row["state"] == "dispatching" else row["state"]
             if state not in {"accepted", "uncertain", "not_sent"}:
                 state = "uncertain"
@@ -598,11 +815,13 @@ class Receiver:
         self.write_health()
         if delivery.get("state") == "empty":
             return {"state": "empty"}
-        result = self.process(delivery)
+        result = self.process_control(delivery) if delivery.get("state") == "control" else self.process(delivery)
         self.maintenance()
         return result
 
     def run(self, wait=25, stop=None):
+        if self.native_v2:
+            return self._run_parallel(wait, stop)
         while stop is None or not stop():
             try:
                 result = self.run_once(wait)
@@ -614,6 +833,36 @@ class Receiver:
                 # Network faults are retried by the next poll. The exception
                 # text is deliberately not logged because it may contain URLs.
                 time.sleep(5)
+
+    def _run_parallel(self, wait, stop):
+        # This bounds native executions, not eligible chats or durable messages.
+        # The authenticated server offers one message per target until its ACK.
+        active = set()
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="native-receiver") as workers:
+            while stop is None or not stop():
+                for future in tuple(active):
+                    if future.done():
+                        active.remove(future)
+                        try:
+                            future.result()
+                        except Exception:
+                            # Durable receipts retry only ACKs on maintenance.
+                            pass
+                if len(active) >= 4:
+                    time.sleep(.05)
+                    continue
+                try:
+                    self.maintenance()
+                    delivery = self.poll(0 if active else wait)
+                    self.last_successful_poll = self.clock()
+                    self.write_health()
+                    if delivery.get("state") == "empty":
+                        time.sleep(.1)
+                        continue
+                    handler = self.process_control if delivery.get("state") == "control" else self.process
+                    active.add(workers.submit(handler, delivery))
+                except BridgeError:
+                    time.sleep(5)
 
 
 def report_notification(local, task_id, notification_id, state, opener=None, origin=None, peers=None):

@@ -23,6 +23,11 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def valid_native_software(value):
+    """An opaque native host name, never a Python module or executable."""
+    return isinstance(value, str) and value != "a2a" and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", value) is not None
+
+
 def registration_alias(value):
     if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff]{1,40}", value)
             or value.upper().startswith("A2A-") or value.casefold() in {"ui", "agents", "devices", "health", "shutdown", "package"}):
@@ -118,13 +123,45 @@ def external_a2a_ready(local, peer, alias=None, *, require_verified=True):
 
 
 class Policy:
-    """Check registration and identity, without per-software or direction rules.
+    """Check native device trust or legacy identity, without direction rules.
 
     The historical name is kept for existing delivery callers. The policy never
     opens the old UI/password files or reads legacy direction permission fields.
     """
     def __init__(self, root, local, peers):
         self.local, self.peers = local, peers
+
+    def native_ready(self, peer):
+        """Trust a paired device's native address, not an arbitrary connector.
+
+        A device authenticates its own sessions. The receiving native adapter
+        still verifies that the requested original conversation actually exists.
+        No URL, module name, or command in a request can add an adapter here.
+        """
+        from chat_address import enabled
+        from host_adapters import NATIVE_SOFTWARE
+        try:
+            ref = chat_ref(peer)
+        except (TypeError, ValueError):
+            return False
+        if not enabled(self.local) or not valid_native_software(ref[1]):
+            return False
+        local_target = ref[0] == self.local.get("device_id")
+        if local_target and ref[1] not in NATIVE_SOFTWARE:
+            return False
+        if not local_target and ref[0] not in self.local.get("a2a", {}).get("device_tokens", {}):
+            return False
+        if isinstance(peer, dict) and peer.get("transport") not in (None, "native"):
+            return False
+        # An independently configured A2A endpoint must keep its exact URL and
+        # credential checks, even if it happens to advertise a native host name.
+        for configured in self.peers.values():
+            try:
+                if is_external_a2a(configured) and chat_ref(configured) == ref:
+                    return False
+            except (TypeError, ValueError):
+                continue
+        return True
 
     def chat_list(self):
         registered = []
@@ -161,7 +198,11 @@ class Policy:
         if source == target:
             return denied("来源和目标须是不同原聊天")
         identities = {compact(chat["ref"]): chat for chat in self.chat_list()}
-        for ref in (source, target):
+        for peer, ref in ((source_peer, source), (target_peer, target)):
+            if self.native_ready(peer):
+                continue
+            if isinstance(peer, dict) and is_external_a2a(peer) and not external_a2a_ready(self.local, peer):
+                return denied("外部伙伴的端点或独立凭据尚未唯一核验")
             chat = identities.get(compact(ref))
             if not chat or not chat["verified"]:
                 return denied("原聊天未唯一核验或设备未配对")

@@ -23,6 +23,7 @@ class NativeAdmissionTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.record = self.root / "broker.jsonl"
+        self.lifecycle = self.root / "lifecycle.jsonl"
         self.received = []
         self.status = 200
         self.permission = {"allowed": True, "allow_busy": False, "action": "task", "task_id": "task"}
@@ -48,21 +49,28 @@ class NativeAdmissionTests(unittest.TestCase):
                       "consumePort": self.server.server_port, "target": {"device_id": "pc", "software": "workbuddy", "conversation_id": "wb"},
                       "permit": {"ticket": "fictional-once-ticket", "task_id": "task", "action": "task"}}
 
-    def run_broker(self, states=("idle",), outcome="accepted", wait=0, history="empty"):
+    def run_broker(self, states=("idle",), outcome="accepted", wait=0, history="empty", close_mode="ok"):
         self.input["waitIdle"] = wait
-        if self.record.exists():
-            self.record.unlink()
+        for path in (self.record, self.lifecycle):
+            if path.exists():
+                path.unlink()
         fake = self.root / "fake-sdk.cjs"
         script = """
 function init_lib() {}
 const fs = require('node:fs');
+const lifecycle = entry => fs.appendFileSync(LIFECYCLE, JSON.stringify(entry)+'\\n');
+const log = console.log.bind(console);
+console.log = line => { lifecycle({type:JSON.parse(line).event}); log(line); };
+process.on('exit', code => lifecycle({type:'exit',code}));
 const states = STATES;
 let index = 0;
 let admission;
 let wireText;
 let reads = 0;
-const lib_exports = {handshake:async()=>({sdk:{request:async(channel, cmd, options)=>{
+const sdk = {request:async(channel, cmd, options)=>{
   fs.appendFileSync(RECORD, JSON.stringify({...cmd, timeoutMs:options.timeoutMs})+'\\n');
+  if (cmd.type.endsWith(':list')) return {payload:{success:true,result:{items:[{id:'wb',title:'Fictional'}],hasMore:false}}};
+  if (cmd.type.endsWith(':get') && OUTCOME==='get_error') throw new Error('fictional get failure');
   if (cmd.type.endsWith(':get')) return {payload:{success:true,result:{info:{id:'wb',state:states[Math.min(index++,states.length-1)]}}}};
   if (cmd.type.endsWith(':inputHistory')) throw new Error('unsupported remote command');
   if (cmd.type.endsWith(':requests')) {
@@ -84,16 +92,81 @@ const lib_exports = {handshake:async()=>({sdk:{request:async(channel, cmd, optio
   if (OUTCOME==='lost') throw new Error('fictional lost response');
   if (OUTCOME==='writer_occupied') return {payload:{success:false,error:{code:'writer_occupied',message:'busy'}}};
   return {payload:{success:true,result:OUTCOME.startsWith('queued')?{disposition:'queued',item:{id:'queue',clientRequestId:OUTCOME==='queued_wrong_id'?'another':cmd.args[2].clientRequestId}}:{}}};
-}}})};
-""".replace("STATES", json.dumps(states)).replace("RECORD", json.dumps(str(self.record))).replace("OUTCOME", json.dumps(outcome)).replace("HISTORY", json.dumps(history))
+}};
+if (CLOSE_MODE!=='missing') sdk.close = CLOSE_MODE==='invalid'?true:async()=>{
+  lifecycle({type:'close-start'});
+  await new Promise(resolve=>setTimeout(resolve,20));
+  if (CLOSE_MODE==='reject') { lifecycle({type:'close-reject'}); throw new Error('fictional close failed'); }
+  lifecycle({type:'close-done'});
+};
+const lib_exports = {handshake:async()=>({sdk})};
+""".replace("STATES", json.dumps(states)).replace("RECORD", json.dumps(str(self.record))).replace("OUTCOME", json.dumps(outcome)).replace("HISTORY", json.dumps(history)).replace("LIFECYCLE", json.dumps(str(self.lifecycle))).replace("CLOSE_MODE", json.dumps(close_mode))
         fake.write_text(script, encoding="utf8")
         self.input["sdkFile"] = str(fake)
         result = subprocess.run(["node", str(Path(workbuddy.__file__).with_name("workbuddy_sync.cjs"))],
                                 input=json.dumps(self.input), text=True, capture_output=True, timeout=12)
         event = json.loads(result.stdout)
-        commands = [json.loads(line) for line in self.record.read_text().splitlines()]
+        self.assertEqual(result.returncode, 0 if event["event"] == "result" else 1, result.stderr)
+        commands = [json.loads(line) for line in self.record.read_text().splitlines()] if self.record.exists() else []
         sends = [c for c in commands if c["type"].endswith(":sendPrompt")]
         return event, commands, sends
+
+    def assert_closed_before_output(self, event_kind, exit_code):
+        lifecycle = [json.loads(line) for line in self.lifecycle.read_text().splitlines()]
+        self.assertEqual([entry["type"] for entry in lifecycle],
+                         ["close-start", "close-done", event_kind, "exit"])
+        self.assertEqual(lifecycle[-1]["code"], exit_code)
+
+    def test_status_success_and_failure_wait_for_async_close_before_output(self):
+        self.input["mode"] = "status"
+        for outcome in ("accepted", "get_error"):
+            with self.subTest(outcome=outcome):
+                event, commands, sends = self.run_broker(states=("working",), outcome=outcome)
+                self.assertEqual([command["type"] for command in commands], ["wb:conversations:get"])
+                self.assertEqual(sends, [])
+                self.assertEqual(self.received, [])
+                if outcome == "accepted":
+                    self.assertEqual(event["result"]["state"], "working")
+                self.assert_closed_before_output(event["event"], 0 if outcome == "accepted" else 1)
+
+    def test_directory_waits_for_async_close_before_result(self):
+        self.input.update(mode="find_chats", query="")
+        event, commands, sends = self.run_broker()
+        self.assertEqual(event["result"], {"chats": [{"id": "wb", "title": "Fictional"}], "complete": True})
+        self.assertEqual([command["type"] for command in commands], ["wb:conversations:list"])
+        self.assertEqual(sends, [])
+        self.assertEqual(self.received, [])
+        self.assert_closed_before_output("result", 0)
+
+    def test_send_success_and_failure_wait_for_async_close_without_retry(self):
+        for outcome, state in (("accepted", "accepted"), ("writer_occupied", "not_sent"), ("lost", "uncertain")):
+            with self.subTest(outcome=outcome):
+                self.received.clear()
+                event, commands, sends = self.run_broker(outcome=outcome)
+                self.assertEqual(event.get("result", event)["state"], state)
+                self.assertEqual(len(sends), 1)
+                self.assertEqual(len(self.received), 1)
+                self.assert_closed_before_output(event["event"], 0 if outcome == "accepted" else 1)
+
+    def test_close_failure_never_outputs_delivery_success_or_retries(self):
+        self.input["confirmDelivery"] = True
+        event, commands, sends = self.run_broker(outcome="queued", close_mode="reject")
+        self.assertEqual(event["event"], "error")
+        self.assertEqual(event["state"], "uncertain")
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(len(self.received), 1)
+        lifecycle = [json.loads(line)["type"] for line in self.lifecycle.read_text().splitlines()]
+        self.assertEqual(lifecycle, ["close-start", "close-reject", "error", "exit"])
+
+    def test_missing_or_invalid_close_rejects_before_host_requests_and_permission(self):
+        for close_mode in ("missing", "invalid"):
+            with self.subTest(close_mode=close_mode):
+                event, commands, sends = self.run_broker(close_mode=close_mode)
+                self.assertEqual(event["state"], "not_sent")
+                self.assertIn("关闭接口", event["error"])
+                self.assertEqual(commands, [])
+                self.assertEqual(sends, [])
+                self.assertEqual(self.received, [])
 
     def test_idle_consumes_bound_permission_then_submits_once_without_steer(self):
         event, commands, sends = self.run_broker()
@@ -271,6 +344,33 @@ class HelperTests(unittest.TestCase):
                              {"device_id": "pc", "software": "workbuddy", "conversation_id": "wb"},
                              "send", "task", "message")
         load.assert_not_called()
+
+    def test_multiple_native_accounts_only_send_after_matching_original_chat(self):
+        routes = [{"userId": "other-current-account"}, {"userId": "matching-current-account"}]
+        request = {"sdkFile": "fictional-sdk", "conversationId": "fictional-original",
+                   "mode": "send", "waitIdle": 0, "text": "message", "permit": {"ticket": "fictional"}}
+        uncertain = BridgeError("write outcome unknown", "uncertain")
+        with mock.patch.object(workbuddy, "_run_native",
+                               side_effect=[BridgeError("not this account"), {"state": "idle"}, uncertain]) as native:
+            with self.assertRaises(BridgeError) as caught:
+                workbuddy._route_operation({}, request, routes)
+        self.assertIs(caught.exception, uncertain)
+        first, second, sent = [call.args[1] for call in native.call_args_list]
+        for probe in (first, second):
+            self.assertEqual(probe["mode"], "status")
+            self.assertEqual(probe["conversationId"], request["conversationId"])
+            self.assertNotIn("text", probe)
+            self.assertNotIn("permit", probe)
+        self.assertEqual(sent, {**request, **routes[1]})
+
+    def test_ambiguous_original_does_not_submit_under_either_account(self):
+        routes = [{"userId": "fictional-a"}, {"userId": "fictional-b"}]
+        request = {"sdkFile": "fictional-sdk", "conversationId": "fictional-original",
+                   "mode": "send", "waitIdle": 0, "text": "message"}
+        with mock.patch.object(workbuddy, "_run_native", return_value={"state": "idle"}) as native:
+            with self.assertRaisesRegex(BridgeError, "无法唯一核验"):
+                workbuddy._route_operation({}, request, routes)
+        self.assertEqual([call.args[1]["mode"] for call in native.call_args_list], ["status", "status"])
 
 
 if __name__ == "__main__":

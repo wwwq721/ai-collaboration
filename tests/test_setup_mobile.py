@@ -22,7 +22,7 @@ class SetupMobileTests(unittest.TestCase):
             self.assertEqual(local["platform"], "minis")
             self.assertEqual(local["machine_name"], setup_mobile.platform.node())
             self.assertEqual(local["python"], "/phone/python")
-            self.assertEqual(local["network"], {})
+            self.assertEqual(local["network"], {"native_chat_protocol": 2})
             self.assertEqual(peers["peers"]["Minis"]["conversation_id"], "root-session")
             self.assertRegex(local["device_id"], r"^minis-[A-Za-z0-9_-]{12}$")
 
@@ -45,7 +45,7 @@ class SetupMobileTests(unittest.TestCase):
             self.assertEqual(json.loads((root / "local.json").read_text(encoding="utf-8"))["device_id"], "other")
             self.assertFalse((root / "peers.json").exists())
 
-    def test_init_requires_trusted_minis_conversation(self):
+    def test_explicit_resolver_requires_trusted_minis_conversation(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             with self.assertRaises(setup_mobile.SetupError):

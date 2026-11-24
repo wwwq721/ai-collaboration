@@ -1,6 +1,7 @@
 ﻿param(
     [ValidateSet('Check','Install','Uninstall','Pack')][string]$Mode = 'Check',
-    [string]$PackPython = ''
+    [string]$PackPython = '',
+    [string]$Software = ''
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -60,10 +61,10 @@ if ($Mode -eq 'Uninstall') {
 }
 
 $local = Get-Content -LiteralPath (Join-Path $root 'local.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-& $local.python -X utf8 -B (Join-Path $root 'scripts/send.py') --check
-if ($LASTEXITCODE -ne 0) { throw '本机配置检查未通过，未安装' }
-& $local.node --check (Join-Path $root 'scripts/workbuddy_sync.cjs')
-if ($LASTEXITCODE -ne 0) { throw 'Node 运行环境检查未通过，未安装' }
+$checkArguments = @('--check')
+if ($Software) { $checkArguments += @('--software', $Software) }
+& $local.python -X utf8 -B (Join-Path $root 'scripts/send.py') @checkArguments
+if ($LASTEXITCODE -ne 0) { throw '所选入口的依赖检查未通过，未安装' }
 if ($Mode -eq 'Check') { exit 0 }
 
 # Preflight every destination before creating either reference.

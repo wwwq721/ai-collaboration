@@ -1,4 +1,4 @@
-"""Verify registered original chats and preserve local credential bindings."""
+"""Prepare trusted devices or legacy chats without exposing their credentials."""
 import argparse
 from contextlib import closing, contextmanager
 import copy
@@ -173,9 +173,11 @@ def _counts(root):
     """Aggregate-only SQLite queries: never SELECT text, result, history, or receipts."""
     definitions = {
         "a2a-mailbox.db": [("replies", "state IN ('waiting','interrupted') OR (state='done' AND result IS NOT NULL)"),
-                            ("device_deliveries", "state IN ('queued','accepted','uncertain') AND finished IS NULL")],
+                            ("device_deliveries", "state IN ('queued','accepted','uncertain') AND finished IS NULL"),
+                            ("device_controls", "state IN ('queued','offered')")],
         "pending-results.db": [("pending_results", "state IN ('prepared','waiting','ready','dispatching')")],
-        "device-receipts.db": [("receipts", "acked=0 OR state IN ('prepared','dispatching','uncertain') OR (state='accepted' AND reply_received=0)")],
+        "device-receipts.db": [("receipts", "acked=0 OR state IN ('prepared','dispatching','uncertain') OR (state='accepted' AND reply_received=0)"),
+                                ("control_receipts", "acked=0 OR state='dispatching'")],
         "a2a-tasks.db": [("tasks", "upper(coalesce(json_extract(status,'$.state'),'')) NOT IN ('COMPLETED','FAILED','CANCELED','CANCELLED','REJECTED','TASK_STATE_COMPLETED','TASK_STATE_FAILED','TASK_STATE_CANCELED','TASK_STATE_REJECTED')")],
     }
     counts, unavailable = {}, []
@@ -214,9 +216,114 @@ def _counts(root):
 
 def inspect(root):
     root, local, book, peers = _configs(root)
+    from chat_address import enabled
+    native = enabled(local)
     return {"chats": Policy(root, local, peers).chat_list(), "queues": _counts(root),
             "message_delivery": local.get("a2a", {}).get("message_delivery") is True
-                                or local.get("network", {}).get("message_delivery") is True}
+                                or local.get("network", {}).get("message_delivery") is True or native,
+            "native_chat_protocol": 2 if native else 1,
+            "per_chat_registration_required": not native}
+
+
+def _native_configuration(local):
+    from chat_address import uses_upstream
+    try:
+        chat_ref([local["device_id"], "codex", "device-setup-check"])
+    except (KeyError, TypeError, ValueError):
+        raise SetupError("本设备身份无效；未切换协议") from None
+    upstream = uses_upstream(local)
+    section = "network" if upstream else "a2a"
+    config = local.get(section)
+    if not isinstance(config, dict):
+        raise SetupError("设备服务或配对配置缺失；未切换协议")
+    if upstream:
+        token = config.get("token")
+    else:
+        tokens = config.get("tokens")
+        token = tokens.get("local") if isinstance(tokens, dict) else None
+    if (not isinstance(token, str) or not 32 <= len(token) <= 4096 or not token.isascii()
+            or any(ord(char) <= 32 or ord(char) == 127 for char in token)):
+        raise SetupError("设备缺少可用的既有配对或本机服务凭据；未生成或轮换凭据")
+    if upstream:
+        base = config.get("base_url")
+        try:
+            parsed = urlsplit(base) if isinstance(base, str) else None
+            valid = (parsed is not None and parsed.scheme == "https" and bool(parsed.hostname)
+                     and parsed.username is None and parsed.password is None and not parsed.query and not parsed.fragment
+                     and parsed.path in ("", "/") and (parsed.port is None or 1 <= parsed.port <= 65535)
+                     and not any(ord(char) <= 32 or ord(char) == 127 or char == "\\" for char in base))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise SetupError("上游客户端须已有配对的HTTPS根地址；未修改网络")
+    if "native_chat_protocol" in config and (type(config["native_chat_protocol"]) is not int or config["native_chat_protocol"] not in (1, 2)):
+        raise SetupError("已有原生协议版本无效或较新；未覆盖")
+    return section, config
+
+
+def _recorded_service_stopped(root):
+    """A live recorded process must not escape the configured-port check."""
+    state_path = root / "runtime" / "a2a-service.json"
+    if state_path.is_symlink():
+        raise SetupError("服务状态记录为链接，无法确认已停止")
+    if not state_path.exists():
+        return
+    state = _load(state_path)
+    pid = state.get("pid")
+    if type(pid) is not int or pid <= 0:
+        raise SetupError("服务状态记录无效；请先用既有管理器核对停止状态")
+    if os.name == "nt":
+        from ctypes import wintypes
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        api.OpenProcess.restype = wintypes.HANDLE
+        api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        api.WaitForSingleObject.restype = wintypes.DWORD
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE, no termination rights.
+        if not handle:
+            if ctypes.get_last_error() == 87:  # The recorded PID no longer exists.
+                return
+            raise SetupError("无法确认已记录服务进程停止；未切换")
+        try:
+            stopped = api.WaitForSingleObject(handle, 0) == 0
+        finally:
+            api.CloseHandle(handle)
+    else:
+        try:
+            os.kill(pid, 0)  # POSIX existence probe only; never used on Windows.
+            stopped = False
+        except ProcessLookupError:
+            stopped = True
+        except OSError:
+            raise SetupError("无法确认已记录服务进程停止；未切换") from None
+    if not stopped:
+        raise SetupError("已记录服务进程仍在运行；请先用既有管理器停止，未自动停止进程")
+
+
+def enable_native(root):
+    """Switch only the device's version after a stopped, empty maintenance boundary."""
+    root = Path(root).resolve()
+    with _lock(root):
+        root, local, book, peers = _configs(root)
+        section, config = _native_configuration(local)
+        result = {"enabled": True, "native_chat_protocol": 2, "per_chat_registration_required": False,
+                  "changed": False, "backup": None, "restart_required": False}
+        if config.get("native_chat_protocol") == 2:
+            return result
+        if (root / "runtime").is_symlink():
+            raise SetupError("运行状态目录为链接，无法核对在途状态")
+        if section == "a2a":
+            _recorded_service_stopped(root)
+        with _stopped(root, local):
+            queues = _counts(root)
+            if queues["unavailable"]:
+                raise SetupError("无法核对全部在途记录；未切换协议")
+            if queues["active"]:
+                raise SetupError("仍有在途任务或未确认交付；未切换协议")
+            config["native_chat_protocol"] = 2
+            backup = _transaction(root, {root / "local.json": local})
+        return {**result, "changed": True, "backup": backup, "restart_required": True}
 
 
 def prepare(root, verified_refs):
@@ -224,6 +331,11 @@ def prepare(root, verified_refs):
     root = Path(root).resolve()
     with _lock(root):
         root, local, book, peers = _configs(root)
+        from chat_address import enabled
+        if enabled(local) and not verified_refs:
+            return {"prepared": True, "verified_count": 0, "backup": None, "restart_required": False,
+                    "native_chat_protocol": 2, "per_chat_registration_required": False,
+                    "note": "原生协议使用设备身份和逐次真实来源，无需逐聊天准备"}
         try:
             refs = [chat_ref(ref) for ref in verified_refs]
         except (ValueError, TypeError):
@@ -282,14 +394,15 @@ def prepare(root, verified_refs):
 
 @contextmanager
 def _stopped(root, local):
-    if local.get("platform") == "minis":
+    from chat_address import uses_upstream
+    if uses_upstream(local):
         from device_receiver import _instance_lock
         from workbuddy import BridgeError
         try:
             with _instance_lock(root):
                 yield
         except (OSError, BridgeError):
-            raise SetupError("手机接收器仍在运行或无法确认已停止；未切换") from None
+            raise SetupError("设备接收器仍在运行或无法确认已停止；未切换") from None
         return
     config = local.get("a2a", {})
     if config.get("host", "127.0.0.1") != "127.0.0.1":
@@ -337,6 +450,12 @@ def _phone_handoffs(root):
 
 def bind_phone_sources(root, verified_sources):
     """Correct transport-only peer software using an already paired exact source address."""
+    if not verified_sources:
+        from chat_address import enabled
+        _, local, _, _ = _configs(root)
+        if local.get("platform") == "minis" and enabled(local):
+            return {"phone_sources_updated": 0, "sources": [], "backup": None, "restart_required": False,
+                    "native_chat_protocol": 2, "per_chat_registration_required": False}
     if (not isinstance(verified_sources, (list, tuple)) or not verified_sources
             or any(not isinstance(item, (list, tuple)) or len(item) != 4
                    or any(not isinstance(value, str) or not value for value in item) for item in verified_sources)):
@@ -381,7 +500,7 @@ def bind_phone_sources(root, verified_sources):
 
 def main():
     parser = argparse.ArgumentParser(description="核对原聊天接入；不接收或显示密钥")
-    parser.add_argument("action", choices=("inspect", "prepare", "phone-sources"))
+    parser.add_argument("action", choices=("inspect", "enable-native", "prepare", "phone-sources"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--verify", nargs=3, action="append", metavar=("DEVICE", "SOFTWARE", "CHAT"))
     parser.add_argument("--bind", nargs=4, action="append", metavar=("ALIAS", "DEVICE", "SOFTWARE", "CHAT"))
@@ -389,6 +508,8 @@ def main():
     try:
         if args.action == "inspect":
             result = inspect(args.root)
+        elif args.action == "enable-native":
+            result = enable_native(args.root)
         elif args.action == "prepare":
             result = prepare(args.root, args.verify or [])
         else:

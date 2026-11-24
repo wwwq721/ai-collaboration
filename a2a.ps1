@@ -1,6 +1,21 @@
-﻿param([ValidateSet('Install','Start','Stop','Status')][string]$Mode = 'Status')
+﻿param([ValidateSet('Install','Start','StartWithNotice','Stop','Status')][string]$Mode = 'Status')
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+if ($Mode -eq 'StartWithNotice') {
+    $notice = New-Object -ComObject WScript.Shell
+    try {
+        # Finish Start and release its management lock before showing the dialog.
+        $result = & $PSCommandPath -Mode Start | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $result.state -ne 'running') { throw '未能确认后台已启动' }
+    } catch {
+        $null = $notice.Popup('未能确认协作后台已启动。', 0, 'AI 协作后台', 16)
+        exit 1
+    }
+    $null = $notice.Popup('协作后台已启动。关闭此窗口后，后台会继续运行。', 0, 'AI 协作后台', 64)
+    exit 0
+}
+
 $root = [IO.Path]::GetFullPath($PSScriptRoot)
 $folder = Get-Item -LiteralPath $root -Force
 if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -58,7 +73,7 @@ if ($Mode -eq 'Install') {
         $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
         try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
         $settings = [pscustomobject]@{
-            host='127.0.0.1'; port=8788; idle_wait_seconds=300; task_timeout=900
+            host='127.0.0.1'; port=8788; idle_wait_seconds=300; task_timeout=900; native_chat_protocol=2
             tokens=@{local=[Convert]::ToBase64String($bytes)}
         }
         $local | Add-Member -MemberType NoteProperty -Name a2a -Value $settings
@@ -97,9 +112,16 @@ if ($Mode -eq 'Stop') {
 $health = Read-Health $port
 if ($Mode -eq 'Status') {
     if ($process -and $health -and $health.service -eq 'ai-collaboration-a2a' -and $health.instance -eq $state.instance) {
-        Write-Result @{state='running'; url="http://127.0.0.1:$port"; agents=$health.agents}
+        $result = @{state='running'; pid=$process.Id; url="http://127.0.0.1:$port"; agents=$health.agents}
+        if ($health.pid -gt 0 -and $health.pid -ne $process.Id) {
+            $result.pid = [int]$health.pid
+            $result.launcher_pid = $process.Id
+        }
+        Write-Result $result
+    } elseif ($process) {
+        Write-Result @{state='unhealthy'; pid=$process.Id}
     } else {
-        Write-Result @{state= $(if ($process) {'unhealthy'} else {'stopped'})}
+        Write-Result @{state='stopped'}
     }
     exit 0
 }

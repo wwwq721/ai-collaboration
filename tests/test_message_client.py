@@ -237,6 +237,25 @@ class MessageClientTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.dict(os.environ, {"CODEBUDDY_SESSION_ID": "target"}), self.assertRaises(BridgeError):
             send.run({"to": "Buddy", "text": "ambiguous"}, self.root)
 
+    async def test_explicit_external_uri_retains_configured_alias_and_credential_route(self):
+        from chat_address import to_address
+        local = {**self.local, "a2a": {**self.local["a2a"], "native_chat_protocol": 2}}
+        external = {"alias": "ExternalAlias", "device_id": "fictional-remote", "software": "fictional-external",
+                    "conversation_id": "external-chat", "transport": "a2a", "enabled": True, "verified": True,
+                    "verified_ref": ["fictional-remote", "fictional-external", "external-chat"],
+                    "url": "https://external.example/agent", "verified_url": "https://external.example/agent"}
+        resolved = send.peer_at({"externalalias": external}, to_address(external), local)
+        self.assertEqual(resolved, external)
+        central = collaboration_client.central_peer(local, resolved)
+        self.assertEqual(central["alias"], "ExternalAlias")
+        self.assertEqual(central["url"], "http://127.0.0.1:8788/agents/ExternalAlias")
+        self.assertNotIn("native_chat", central)
+        for key in ("verified_url", "verified_ref", "transport"):
+            self.assertEqual(central[key], external[key])
+        disabled = {**external, "enabled": False}
+        with self.assertRaises(BridgeError):
+            send.peer_at({"externalalias": disabled}, to_address(disabled), local)
+
     async def test_full_exchange_skips_legacy_continuity_and_accepts_two_messages(self):
         from a2a_state import Mailbox
         from message_delivery import SKILL_ID

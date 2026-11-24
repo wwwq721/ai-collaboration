@@ -84,6 +84,34 @@ class PolicyTests(unittest.TestCase):
         claimed={**self.b,"conversation_id":"another-original","verified":True}
         self.assertFalse(self.policy.check(claimed,self.a)["contact"])
 
+    def test_v2_native_chats_do_not_require_registration_or_per_chat_flags(self):
+        self.local["a2a"]["native_chat_protocol"] = 2
+        source = {"device_id": "pc", "software": "codex", "conversation_id": "new-source"}
+        for number in range(40):
+            target = {"device_id": "phone", "software": "minis", "conversation_id": "old-chat-" + str(number)}
+            self.assertTrue(self.policy.check(source, target)["contact"])
+            self.assertTrue(self.policy.check(chat_ref(target), chat_ref(source))["contact"])
+        self.assertEqual(len(self.peers), 2)
+
+    def test_v2_native_addresses_still_require_paired_devices_and_known_adapters(self):
+        self.local["a2a"]["native_chat_protocol"] = 2
+        source = {"device_id": "pc", "software": "codex", "conversation_id": "new-source"}
+        for target in ({"device_id": "unknown", "software": "minis", "conversation_id": "chat"},
+                       {"device_id": "phone", "software": "arbitrary.module", "conversation_id": "chat"},
+                       {"device_id": "phone", "software": "a2a", "conversation_id": "chat", "url": "https://unknown.example/agent"}):
+            self.assertFalse(self.policy.native_ready(target))
+            self.assertFalse(self.policy.check(source, target)["contact"])
+
+    def test_v2_does_not_reclassify_external_endpoint_as_native(self):
+        self.local["a2a"]["native_chat_protocol"] = 2
+        peer = self.external()
+        peer.update(device_id="phone", software="codex")
+        peer["verified_ref"] = chat_ref(peer)
+        self.assertTrue(self.policy.check(self.a, peer)["contact"])
+        self.assertFalse(self.policy.native_ready(chat_ref(peer)))
+        peer["url"] = "https://trusted.example/changed"
+        self.assertFalse(self.policy.check(self.a, chat_ref(peer))["contact"])
+
     def external(self):
         peer = {"alias": "外部", "device_id": "independent-device", "software": "new-host", "transport": "a2a",
                 "conversation_id": "verified-original-chat", "url": "https://trusted.example/a2a/chat-one", "verified": True}

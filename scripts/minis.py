@@ -1,27 +1,46 @@
 """Minis native session identity and one-shot follow-up adapter."""
 import json
 import os
+from pathlib import Path
 import re
+import shutil
 import subprocess
+import time
 
 from workbuddy import BridgeError
 
 
+ROOT = Path(__file__).resolve().parent.parent
 _MAX_PARENT_HOPS = 16
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 
 
-def _run(argv, runner):
+def _run(argv, runner, *, root=None, timeout=30):
     """Run a CLI command without a shell and with bounded output time."""
     try:
-        return runner(
-            argv, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        # Resolve once and execute that same file; later PATH changes cannot
+        # make the first-use record describe a different candidate.
+        executable = shutil.which(argv[0]) if runner is subprocess.run else None
+        executable = str(Path(executable).resolve()) if executable else None
+        result = runner(
+            [executable, *argv[1:]] if executable else argv,
+            capture_output=True, text=True, encoding="utf-8", timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
         raise BridgeError("Minis CLI 等待超时，请先核对任务，勿自动重发", "uncertain") from error
     except Exception as error:
         # Never echo native stderr/stdout: it may contain prompts or local data.
         raise BridgeError("Minis CLI 无法确认执行结果（" + type(error).__name__ + "）", "uncertain") from error
+    if executable and getattr(result, "returncode", 1) == 0:
+        try:
+            from host_registry import record_software_path
+            purpose = {"minis-sessions-cli": "sessions_cli", "minis-scheduled": "scheduled_cli"}.get(argv[0])
+            if purpose:
+                record_software_path(ROOT if root is None else root, "minis", purpose,
+                                     executable, "native_cli")
+        except Exception:
+            pass
+    return result
 
 
 def _json_result(result, *, uncertain=False):
@@ -54,8 +73,9 @@ def _session_record(value):
     return record if isinstance(record, dict) else None
 
 
-def _inspect_session(session_id, runner):
-    result = _run(["minis-sessions-cli", "status", "--id", session_id, "--compact"], runner)
+def _inspect_session(session_id, runner, *, root=None, timeout=30):
+    result = _run(["minis-sessions-cli", "status", "--id", session_id, "--compact"],
+                  runner, root=root, timeout=timeout)
     if getattr(result, "returncode", 1) != 0:
         raise BridgeError("Minis 未确认该会话存在或可读取")
     payload = _json_result(result)
@@ -68,7 +88,7 @@ def _inspect_session(session_id, runner):
     return record
 
 
-def _identity_chain(session_id, runner):
+def _identity_chain(session_id, runner, records=None, *, root=None):
     """Resolve a hidden child to its trusted top-level conversation."""
     current = session_id
     seen = set()
@@ -76,29 +96,122 @@ def _identity_chain(session_id, runner):
         if current in seen:
             raise BridgeError("Minis 会话父级关系存在循环，无法确认身份")
         seen.add(current)
-        record = _inspect_session(current, runner)
-        parent = record.get("parent_session_id")
-        if parent in (None, ""):
+        record = records.get(current) if records is not None else None
+        if record is None:
+            record = _inspect_session(current, runner, root=root)
+            if records is not None:
+                records[current] = record
+        if "parent_session_id" not in record:
             return current, record
+        parent = record["parent_session_id"]
         if not isinstance(parent, str) or not _SAFE_ID.fullmatch(parent) or parent == current:
             raise BridgeError("Minis 会话父级身份无效")
         current = parent
     raise BridgeError("Minis 会话父级层级过深，无法确认身份")
 
 
-def resolve_conversation(environ=os.environ, runner=subprocess.run):
+def resolve_conversation(environ=os.environ, runner=subprocess.run, *, root=None):
     """Return the current trusted root session ID from Minis' environment."""
     session_id = environ.get("MINIS_CHAT_SESSION_ID")
     if not isinstance(session_id, str) or not _SAFE_ID.fullmatch(session_id):
         raise BridgeError("未识别到有效的 Minis 当前会话身份")
-    conversation_id, _ = _identity_chain(session_id, runner)
+    conversation_id, _ = _identity_chain(session_id, runner, root=root)
     return conversation_id
+
+
+def find_chats(local, query="", runner=subprocess.run, *, root=None):
+    """List native metadata, normalize hidden children, and strip previews.
+
+    The pinned CLI has a 100-candidate ceiling and no pagination. A larger
+    native total makes the directory incomplete; status by explicit ID is
+    never gated by membership in this list.
+    """
+    if not isinstance(query, str) or len(query) > 200:
+        raise BridgeError("聊天标题查询须为不超过 200 字的文字")
+    result = _run(["minis-sessions-cli", "list", "--limit", "100"], runner, root=root)
+    if getattr(result, "returncode", 1) != 0:
+        raise BridgeError("Minis 原生聊天目录未获确认")
+    payload = _json_result(result)
+    if (payload.get("ok") is not True or payload.get("tool") not in (None, "minis-sessions-cli")
+            or payload.get("action") not in (None, "list")):
+        raise BridgeError("Minis 原生聊天目录格式不受支持")
+    data = payload.get("data")
+    candidates = data.get("sessions") if isinstance(data, dict) else None
+    total = data.get("count") if isinstance(data, dict) else None
+    if not isinstance(candidates, list) or type(total) is not int or total < 0:
+        raise BridgeError("Minis 原生聊天目录缺少会话列表")
+    from host_adapters import ChatRef
+    chats, seen, records = [], set(), {}
+    rejected, candidate_ids = False, set()
+    # The CLI's native ceiling is not a per-chat collaboration quota.
+    for candidate in candidates:
+        session_id = candidate.get("session_id") if isinstance(candidate, dict) else None
+        if not isinstance(session_id, str) or not _SAFE_ID.fullmatch(session_id):
+            rejected = True
+            continue
+        if session_id in candidate_ids:
+            rejected = True
+        candidate_ids.add(session_id)
+        try:
+            conversation_id, record = _identity_chain(session_id, runner, records, root=root)
+        except BridgeError:
+            rejected = True
+            continue
+        if conversation_id in seen:
+            continue
+        seen.add(conversation_id)
+        title = record.get("title")
+        if not isinstance(title, str):
+            # A root candidate can supply its own native title. A child's
+            # title must never replace its parent's title after normalization.
+            title = candidate.get("title") if conversation_id == session_id else ""
+        title = title if isinstance(title, str) else ""
+        if query.casefold() not in title.casefold():
+            continue
+        entry = {**ChatRef(local.get("device_id"), "minis", conversation_id).to_dict(), "title": title}
+        group = record.get("group")
+        if isinstance(group, str):
+            entry["group"] = group
+        chats.append(entry)
+    complete = not rejected and total == len(candidates) == len(candidate_ids)
+    if complete:
+        return {"chats": chats, "complete": True}
+    reason = "Minis 原生目录最多 100 个候选且无分页，明确编号可单独核验"
+    if rejected:
+        reason += "；部分候选未能完成原生父会话核验"
+    return {"chats": chats, "complete": False, "reason": reason}
 
 
 def _busy_state(record):
     """Return the pinned CLI's authoritative is_running boolean, if present."""
     value = record.get("is_running")
     return value if isinstance(value, bool) else None
+
+
+def wait_for_idle(session_id, seconds, runner=subprocess.run, *, root=None):
+    """Wait before the receiver asks for its one-use submission authorization."""
+    if not isinstance(session_id, str) or not _SAFE_ID.fullmatch(session_id):
+        raise BridgeError("Minis 原聊天地址无效，未投递")
+    deadline = time.monotonic() + seconds
+    remaining = seconds
+    while remaining > 0:
+        try:
+            record = _inspect_session(session_id, runner, root=root, timeout=min(30, remaining))
+        except BridgeError as error:
+            raise BridgeError("Minis 未确认原聊天忙闲状态，未投递") from error
+        if "parent_session_id" in record:
+            raise BridgeError("Minis 隐藏子会话不能作为原聊天，未投递")
+        busy = _busy_state(record)
+        if busy is None:
+            raise BridgeError("Minis 没有返回明确的忙闲状态，未投递")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if not busy:
+            return
+        time.sleep(min(1, remaining))
+        remaining = deadline - time.monotonic()
+    raise BridgeError("等待 Minis 当前轮结束超时，未投递")
 
 
 def _created_task(payload, expected_label, session_id):
@@ -142,7 +255,7 @@ def _list_task(list_result, task_id):
     return matches[0], True
 
 
-def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, expired=False):
+def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, expired=False, *, root=None):
     """Remove only a finished or expired, uniquely identified A2A one-shot task.
 
     On normal completion, the caller must already know the original message
@@ -158,7 +271,7 @@ def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, ex
         return {"state": "pending"}
 
     try:
-        session = _inspect_session(conversation_id, runner)
+        session = _inspect_session(conversation_id, runner, root=root)
     except BridgeError:
         return {"state": "pending"}
     # True means active; missing/non-boolean means the CLI did not prove idle.
@@ -166,10 +279,7 @@ def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, ex
         return {"state": "pending"}
 
     try:
-        listed = runner(
-            ["minis-scheduled", "list", "--compact"], capture_output=True,
-            text=True, encoding="utf-8", timeout=30,
-        )
+        listed = _run(["minis-scheduled", "list", "--compact"], runner, root=root)
     except Exception:
         return {"state": "pending"}
     task, list_proven = _list_task(listed, task_id)
@@ -198,10 +308,7 @@ def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, ex
         return {"state": "pending"}
 
     try:
-        deleted = runner(
-            ["minis-scheduled", "delete", "--id", task_id], capture_output=True,
-            text=True, encoding="utf-8", timeout=30,
-        )
+        deleted = _run(["minis-scheduled", "delete", "--id", task_id], runner, root=root)
     except Exception:
         return {"state": "pending"}
     if getattr(deleted, "returncode", 1) != 0:
@@ -216,7 +323,7 @@ def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, ex
 
 
 def invoke(local, peer, mode, text="", message_id=None, source="", wait_idle=0,
-           environ=os.environ, runner=subprocess.run):
+           environ=os.environ, runner=subprocess.run, *, root=None):
     """Inspect a Minis conversation or schedule one follow-up in that chat.
 
     ``local``/``source``/``wait_idle`` are accepted for send.py compatibility.
@@ -229,9 +336,9 @@ def invoke(local, peer, mode, text="", message_id=None, source="", wait_idle=0,
 
     # A peer address must name the actual root chat. Hidden children are never
     # promoted here; only the local sender identity may follow trusted parents.
-    record = _inspect_session(target, runner)
-    if record.get("parent_session_id") not in (None, ""):
-        raise BridgeError("Minis 目标是隐藏子会话，不能作为登记原聊天")
+    record = _inspect_session(target, runner, root=root)
+    if "parent_session_id" in record:
+        raise BridgeError("Minis 目标是隐藏子会话，不能作为原聊天收件地址")
 
     if mode == "status":
         result = {"state": "ready", "exists": True}
@@ -254,7 +361,7 @@ def invoke(local, peer, mode, text="", message_id=None, source="", wait_idle=0,
     # From this point the scheduler may have accepted the task even when the
     # process exits abnormally or its receipt is unreadable. Never retry here.
     try:
-        result = runner(argv, capture_output=True, text=True, encoding="utf-8", timeout=30)
+        result = _run(argv, runner, root=root)
     except Exception as error:
         raise BridgeError("Minis 定时任务结果不明，请核对原任务，勿自动重发", "uncertain") from error
     if getattr(result, "returncode", 1) != 0:

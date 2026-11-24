@@ -34,10 +34,12 @@ from urllib.parse import urlsplit
 import zipfile
 
 ROOT_PUBLIC = frozenset({"SKILL.md", "send.ps1", "send.sh", "a2a.ps1", "setup.ps1", "setup.sh",
-                         "requirements-a2a.txt", "requirements-mobile.txt", "references/setup.md"})
+                         "requirements-a2a.txt", "requirements-mobile.txt", "references/setup.md",
+                         "程序修改说明.md"})
 SCRIPT_NAMES = frozenset({
     "a2a_client.py", "a2a_launch.py", "a2a_runtime.py", "a2a_server.py", "a2a_state.py",
     "a2a_transport.py", "access_policy.py", "codex_ipc.py", "collaboration_client.py",
+    "chat_address.py", "host_registry.py",
     "delivery_ticket.py", "device_queue.py", "device_receiver.py", "host_adapters.py", "managed_egress.py", "minis.py", "message_delivery.py",
     "network_transport.py", "receiver_manager.py", "receiver.sh", "result_watcher.py", "send.py",
     "setup_mobile.py", "workbuddy.py", "workbuddy_sync.cjs", "manage_upgrade.py", "managed_setup.py", "managed_bridge.py"})
@@ -49,6 +51,8 @@ TEST_NAMES = frozenset({
     "test_managed_client.py", "test_managed_egress.py", "test_managed_setup.py", "test_manager.py", "test_minis.py",
     "test_mobile_routing.py", "test_network_transport.py", "test_receiver_manager.py", "test_result_watcher.py",
     "test_send.py", "test_send_context.py",
+    "test_chat_address.py", "test_host_registry.py", "test_native_gateway.py", "test_native_client.py",
+    "test_native_queue.py", "test_native_create_host.py", "test_native_create_gateway.py", "test_native_setup.py",
     "test_setup_mobile.py", "test_workbuddy_managed.py"})
 TESTS = frozenset("tests/" + name for name in TEST_NAMES)
 MCP_FALLBACK = "references/mcp-fallback.zip"

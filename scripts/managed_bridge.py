@@ -1,4 +1,4 @@
-"""Bind an authenticated caller and each host submission to its registered original chat."""
+"""Bind authenticated devices and each host submission to its original chat."""
 import hashlib
 import json
 import time
@@ -26,22 +26,60 @@ class ManagedBridge:
         self.instance, self.tickets = instance, DeliveryTickets()
         self.token_peers = {}
         config = local["a2a"]
+        from chat_address import enabled
+        native_v2 = enabled(local)
         for alias in config.get("chat_tokens", {}):
             peer = peers.get(alias.casefold())
-            binding = config.get("chat_bindings", {}).get(alias)
-            if not peer or not binding or chat_ref(binding) != chat_ref(peer):
+            bindings = config.get("chat_bindings", {})
+            binding = bindings.get(alias) if isinstance(bindings, dict) else None
+            try:
+                valid = bool(peer and binding and chat_ref(binding) == chat_ref(peer))
+            except (ValueError, TypeError):
+                valid = False
+            if not valid:
+                if native_v2:
+                    # An obsolete per-chat credential has no identity. It
+                    # neither blocks device credentials nor adopts a new chat.
+                    continue
                 raise ValueError("原聊天发件凭据缺少正确的完整身份绑定")
             self.token_peers["chat:" + alias] = peer
+        # Compatibility is a startup binding, not a vote over a growing cache.
+        # Learning a new v2 address must never change an old token's identity.
+        self.legacy_devices = {}
+        for device_id in config.get("device_tokens", {}):
+            candidates = [p for p in peers.values() if p.get("device_id") == device_id
+                          and p.get("conversation_id") and p.get("transport") != "a2a"
+                          and p.get("software") != "a2a"]
+            if len(candidates) == 1:
+                self.legacy_devices["device:" + device_id] = candidates[0]
 
-    def source(self, principal):
+    def source(self, principal, origin=None, *, direct_loopback=False):
+        if origin is not None:
+            from chat_address import enabled, from_address, peer_from_ref
+            if not enabled(self.local):
+                return None
+            try:
+                declared = peer_from_ref(from_address(origin))
+                ref = chat_ref(declared)
+                if principal in self.token_peers:
+                    peer = self.token_peers[principal]
+                    if ref != chat_ref(peer):
+                        return None
+                    # A historical per-chat token cannot become a device key.
+                    return peer if self.policy.native_ready(peer) else None
+                if principal.startswith("device:"):
+                    allowed = (principal[7:] in self.local["a2a"].get("device_tokens", {})
+                               and ref[0] == principal[7:])
+                else:
+                    allowed = (principal == "local" and direct_loopback
+                               and ref[0] == self.local.get("device_id"))
+                return declared if allowed and self.policy.native_ready(declared) else None
+            except (KeyError, TypeError, ValueError, BridgeError):
+                return None
         if principal in self.token_peers:
             peer = self.token_peers[principal]
-        elif principal.startswith("device:"):
-            candidates = [p for p in self.peers.values() if p["device_id"] == principal[7:]
-                          and p.get("conversation_id") and p.get("transport") != "a2a"]
-            if len(candidates) != 1:
-                return None
-            peer = candidates[0]
+        elif principal in self.legacy_devices:
+            peer = self.legacy_devices[principal]
         else:
             return None
         ref = chat_ref(peer)
@@ -54,10 +92,20 @@ class ManagedBridge:
             return self.policy.check(json.loads(row["source_ref"]), json.loads(row["target_ref"]))
         return {"contact": False, "busy": False, "reason": "任务没有可核验的来源和接收聊天"}
 
-    def issue(self, task_id, target, text, message_id, action, busy, wait):
+    def issue(self, task_id, target, text, message_id, action, busy, wait, operation="deliver"):
+        row = self.mailbox.row(task_id)
+        if row and row["operation"] != operation:
+            raise BridgeError("投递许可操作与原消息意图不符")
+        marker = row["create_marker"] if row and operation == "create_chat" else None
+        if operation == "create_chat" and (not row or row["mode"] != "message"
+                or row["instance"] != self.instance or json.loads(row["target_ref"]) != chat_ref(target)):
+            raise BridgeError("新建聊天许可缺少当前消息归属")
         token = self.tickets.issue(task_id, target, text, message_id, action, busy,
-                                   ttl=min(660, max(30, wait + 30)))
-        return {"ticket": token, "task_id": task_id, "action": action, "allow_busy": busy}
+                                   ttl=min(660, max(30, wait + 30)), operation=operation, create_marker=marker)
+        permit = {"ticket": token, "task_id": task_id, "action": action, "allow_busy": busy}
+        if operation == "create_chat":
+            permit.update(operation=operation, create_marker=marker)
+        return permit
 
     def approve_external(self, task_id):
         """Called immediately before the SDK transmits to the registered, verified endpoint."""
@@ -72,12 +120,16 @@ class ManagedBridge:
     def consume(self, data):
         # Consume first so a failed, revoked or modified attempt cannot be replayed.
         permit = self.tickets.consume(data["ticket"], data["target"], data["message_id"],
-                                      data["text_hash"], data["action"], data["task_id"])
+                                      data["text_hash"], data["action"], data["task_id"], operation=data.get("operation", "deliver"))
         with self.mailbox.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM replies WHERE task_id=?", (permit["task_id"],)).fetchone()
             if not row or not row["source_ref"] or not row["target_ref"]:
                 raise BridgeError("不存在已绑定原聊天的任务")
+            if row["operation"] != permit.get("operation", "deliver"):
+                raise BridgeError("一次性许可与已登记消息的操作不符")
+            if row["operation"] == "create_chat" and row["create_marker"] != permit.get("create_marker"):
+                raise BridgeError("新建聊天归属标记与消息登记不符")
             if permit["action"] == "notification":
                 if row["mode"] != "legacy":
                     raise BridgeError("普通消息不接受旧结果通知")
@@ -93,7 +145,11 @@ class ManagedBridge:
                     or json.loads(row["target_ref"]) != chat_ref(data["target"])):
                 raise BridgeError("投递前权限已失效或投递许可已用")
             db.execute("UPDATE replies SET issued_at=? WHERE task_id=?", (time.time(), row["task_id"]))
-            permit["allow_busy"] = permit["allow_busy"] and decision["busy"]
+            from chat_address import enabled
+            native_message = enabled(self.local) and row["mode"] == "message" and row["operation"] == "deliver"
+            # The stored ticket binds the coordinator's timing decision. The
+            # contact policy still applies, including its legacy wait behavior.
+            permit["allow_busy"] = permit["allow_busy"] and (native_message or decision["busy"])
             return permit
 
     async def notify_local(self, job, text):

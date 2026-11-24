@@ -1,13 +1,122 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import minis
 from workbuddy import BridgeError
+
+
+class FirstUsePathTests(unittest.TestCase):
+    def test_public_entries_record_only_inside_the_explicit_temporary_root(self):
+        from host_registry import software_paths
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            fallback = base / "unused-module-root"
+            fallback.mkdir()
+            paths = {name: str(base / name) for name in ("minis-sessions-cli", "minis-scheduled")}
+            for path in paths.values():
+                Path(path).write_text("fictional CLI; never executed", encoding="utf8")
+            cases = (
+                ("resolve", [completed(status("child", parent_session_id="root")), completed(status("root"))],
+                 {"sessions_cli"}),
+                ("find", [completed(directory({"session_id": "child"}, {"session_id": "other"})),
+                          completed(status("child", parent_session_id="root")),
+                          completed(status("root", title="First")), completed(status("other", title="Second"))],
+                 {"sessions_cli"}),
+                ("cleanup", [completed(status("root", is_running=False)), completed(listed_task()),
+                             completed({"deleted": "task-123"})], {"sessions_cli", "scheduled_cli"}),
+                ("invoke", [completed(status("root")), completed(created_task("task-123", "a2a-m-123", "root"))],
+                 {"sessions_cli", "scheduled_cli"}),
+            )
+            for operation, outputs, purposes in cases:
+                package = base / operation
+                package.mkdir()
+                with self.subTest(operation=operation), mock.patch.object(minis, "ROOT", fallback), \
+                     mock.patch.object(minis.shutil, "which", side_effect=paths.get), \
+                     mock.patch.object(minis.subprocess, "run", side_effect=outputs) as runner:
+                    if operation == "resolve":
+                        self.assertEqual(minis.resolve_conversation(
+                            {"MINIS_CHAT_SESSION_ID": "child"}, runner, root=package), "root")
+                    elif operation == "find":
+                        result = minis.find_chats({"device_id": "fictional-phone"}, runner=runner, root=package)
+                        self.assertEqual([chat["conversation_id"] for chat in result["chats"]], ["root", "other"])
+                    elif operation == "cleanup":
+                        self.assertEqual(minis.cleanup_task("task-123", "msg-1", "root", runner, root=package),
+                                         {"state": "removed"})
+                    else:
+                        self.assertEqual(minis.invoke({}, {"conversation_id": "root"}, "send", "body", "m-123",
+                                                     runner=runner, root=package)["state"], "accepted")
+                self.assertEqual(runner.call_count, len(outputs))
+                for call in runner.call_args_list:
+                    executable = call.args[0][0]
+                    self.assertTrue(Path(executable).is_absolute())
+                    self.assertIn(executable, paths.values())
+                recorded = software_paths(package, "minis")
+                self.assertEqual(set(recorded), purposes)
+                for purpose, record in recorded.items():
+                    command = "minis-sessions-cli" if purpose == "sessions_cli" else "minis-scheduled"
+                    self.assertEqual(record["path"], paths[command])
+                self.assertFalse((fallback / "runtime").exists())
+
+    def test_custom_runner_does_not_register_mock_software_paths(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch("host_registry.record_software_path") as record:
+            root = Path(temporary)
+            runner = Runner(completed(status("root")))
+            self.assertEqual(minis.resolve_conversation({"MINIS_CHAT_SESSION_ID": "root"}, runner, root=root), "root")
+            record.assert_not_called()
+            self.assertFalse((root / "runtime").exists())
+
+    def test_actual_follow_up_chain_binds_both_entries_and_never_retries_metadata_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = {name: str(Path(directory) / name) for name in ("minis-sessions-cli", "minis-scheduled")}
+            for path in paths.values():
+                Path(path).write_text("fixture; not executed", encoding="utf8")
+            for failure in (False, True):
+                outputs = [completed(status("root")), completed(created_task("task-123", "a2a-m-123", "root"))]
+                with self.subTest(failure=failure), \
+                     mock.patch.object(minis.shutil, "which", side_effect=paths.get), \
+                     mock.patch.object(minis.subprocess, "run", side_effect=outputs) as runner, \
+                     mock.patch("host_registry.record_software_path", side_effect=OSError("metadata") if failure else None) as record:
+                    result = minis.invoke({}, {"conversation_id": "root"}, "send", "body", "m-123", runner=runner)
+                self.assertEqual(result["state"], "accepted")
+                self.assertEqual(runner.call_count, 2)
+                self.assertEqual(runner.call_args_list[0].args[0][0], str(Path(paths["minis-sessions-cli"]).resolve()))
+                self.assertEqual(runner.call_args_list[1].args[0][0], str(Path(paths["minis-scheduled"]).resolve()))
+                self.assertEqual([call.args[2] for call in record.call_args_list], ["sessions_cli", "scheduled_cli"])
+
+    def test_executes_and_records_same_absolute_cli_for_each_purpose(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "fictional-cli"
+            executable.write_text("fixture; not executed", encoding="utf8")
+            for command, purpose in (("minis-sessions-cli", "sessions_cli"), ("minis-scheduled", "scheduled_cli")):
+                with self.subTest(command=command), \
+                     mock.patch.object(minis.shutil, "which", return_value=str(executable)), \
+                     mock.patch.object(minis.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as runner, \
+                     mock.patch("host_registry.record_software_path") as record:
+                    minis._run([command, "status"], runner)
+                self.assertEqual(runner.call_args.args[0], [str(executable.resolve()), "status"])
+                record.assert_called_once_with(Path(minis.__file__).resolve().parent.parent, "minis", purpose,
+                                               str(executable.resolve()), "native_cli")
+
+    def test_failed_cli_does_not_register_and_metadata_error_does_not_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "fictional-cli"
+            executable.write_text("fixture; not executed", encoding="utf8")
+            for code in (1, 0):
+                result = SimpleNamespace(returncode=code)
+                with mock.patch.object(minis.shutil, "which", return_value=str(executable)), \
+                     mock.patch.object(minis.subprocess, "run", return_value=result) as runner, \
+                     mock.patch("host_registry.record_software_path", side_effect=OSError("fixture")) as record:
+                    self.assertIs(minis._run(["minis-scheduled", "status"], runner), result)
+                runner.assert_called_once()
+                self.assertEqual(record.call_count, 1 if code == 0 else 0)
 
 
 def completed(value, returncode=0):
@@ -17,6 +126,11 @@ def completed(value, returncode=0):
 def status(session_id, **fields):
     return {"ok": True, "tool": "minis-sessions-cli", "action": "status",
             "data": {"session_id": session_id, **fields}}
+
+
+def directory(*sessions, total=None):
+    return {"ok": True, "tool": "minis-sessions-cli", "action": "list",
+            "data": {"count": len(sessions) if total is None else total, "sessions": list(sessions)}}
 
 
 def created_task(task_id, label, session_id):
@@ -68,6 +182,62 @@ class MinisAdapterTests(unittest.TestCase):
         self.assertEqual([call[0][3] for call in runner.calls], ["child", "parent", "root"])
         self.assertTrue(all(call[1]["timeout"] == 30 for call in runner.calls))
 
+    def test_parent_key_presence_is_not_a_false_value_root_shortcut(self):
+        for parent in (None, "", False, 0, "bad id"):
+            with self.subTest(parent=parent), self.assertRaises(BridgeError):
+                minis.resolve_conversation({"MINIS_CHAT_SESSION_ID": "child"},
+                    Runner(completed(status("child", parent_session_id=parent))))
+
+    def test_directory_normalizes_native_parent_chain_and_strips_every_body_field(self):
+        runner = Runner(completed(directory(
+            {"session_id": "child", "title": "A child title", "preview": "private message"},
+            {"session_id": "root", "title": "Algebra", "group": "Courses", "preview": "private"},
+            {"session_id": "other", "title": "Geometry", "preview": "Algebra in private body"},
+        )), completed(status("child", parent_session_id="root", title="A child title")),
+           completed(status("root", title="Algebra", group="Courses", is_running=False,
+                            last_message="private", last_tool_result="private")),
+           completed(status("other", title="Geometry", group="", is_running=False)))
+        result = minis.find_chats({"device_id": "fictional-phone"}, "ALGEBRA", runner)
+        self.assertEqual(result, {"chats": [{"device_id": "fictional-phone", "software": "minis",
+            "conversation_id": "root", "title": "Algebra", "group": "Courses"}], "complete": True})
+        self.assertEqual(runner.calls[0][0], ["minis-sessions-cli", "list", "--limit", "100"])
+        self.assertEqual(len(runner.calls), 4)
+        self.assertTrue(all(call[0][1] in {"list", "status"} for call in runner.calls))
+
+    def test_directory_ceiling_never_rejects_a_direct_id_outside_candidates(self):
+        candidates = [{"session_id": "root-" + str(i), "title": "Chat", "preview": "private"}
+                      for i in range(100)]
+        runner = Runner(completed(directory(*candidates, total=101)),
+            *(completed(status(item["session_id"], title="Chat", is_running=False)) for item in candidates),
+            completed(status("outside-directory", title="Older chat", is_running=False)))
+        result = minis.find_chats({"device_id": "fictional-phone"}, runner=runner)
+        self.assertEqual(len(result["chats"]), 100)
+        self.assertFalse(result["complete"])
+        self.assertIn("100", result["reason"])
+        self.assertEqual(minis.invoke({}, {"conversation_id": "outside-directory"}, "status", runner=runner),
+                         {"state": "ready", "exists": True, "busy": False})
+        self.assertEqual(runner.calls[-1][0][3], "outside-directory")
+
+    def test_directory_invalid_parent_record_is_not_promoted_or_declared_complete(self):
+        for native_status in (status("wrong"), status("child", parent_session_id=""),
+                              {"ok": False, "data": {"error": "session_not_found"}}):
+            runner = Runner(completed(directory({"session_id": "child", "title": "Fake"})),
+                            completed(native_status))
+            with self.subTest(native_status=native_status):
+                result = minis.find_chats({"device_id": "fictional-phone"}, runner=runner)
+                self.assertEqual(result["chats"], [])
+                self.assertFalse(result["complete"])
+
+    def test_directory_unknown_shape_or_failed_list_is_not_success(self):
+        for payload in ({"ok": False, "data": {"error": "private"}},
+                        {"ok": True, "data": {"count": 0}},
+                        {"ok": True, "data": {"count": True, "sessions": []}},
+                        {"ok": True, "action": "search", "data": {"count": 0, "sessions": []}}):
+            runner = Runner(completed(payload))
+            with self.subTest(payload=payload), self.assertRaises(BridgeError):
+                minis.find_chats({"device_id": "fictional-phone"}, runner=runner)
+            self.assertEqual(len(runner.calls), 1)
+
     def test_missing_or_invalid_current_identity_is_rejected_without_cli(self):
         for environ in ({}, {"MINIS_CHAT_SESSION_ID": "bad id"}, {"MINIS_CHAT_SESSION_ID": ""}):
             runner = Runner()
@@ -103,6 +273,19 @@ class MinisAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError, "隐藏子会话"):
             minis.invoke({}, {"conversation_id": "child"}, "send", "hello", "msg-1", runner=runner)
         self.assertEqual(len(runner.calls), 1)
+
+    def test_wait_observes_idle_and_rejects_ambiguous_host_state(self):
+        runner = Runner(completed(status("root", is_running=True)),
+                        completed(status("root", is_running=False)))
+        with mock.patch("minis.time.sleep") as sleep:
+            minis.wait_for_idle("root", 5, runner=runner)
+        sleep.assert_called_once()
+        self.assertEqual([call[0][1:4] for call in runner.calls],
+                         [["status", "--id", "root"], ["status", "--id", "root"]])
+        self.assertTrue(all(call[1]["timeout"] <= 5 for call in runner.calls))
+        unknown = Runner(completed(status("root", is_running="false")))
+        with self.assertRaisesRegex(BridgeError, "没有返回明确的忙闲状态"):
+            minis.wait_for_idle("root", 5, runner=unknown)
 
     def test_send_schedules_explicit_follow_up_and_returns_task_id(self):
         runner = Runner(

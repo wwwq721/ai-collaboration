@@ -3,13 +3,15 @@ import hashlib
 import json
 
 from access_policy import chat_ref, compact, registration_alias
+from chat_address import conversation_label, from_address
 from workbuddy import BridgeError
 
 
 MODE = "message"
 SKILL_ID = "conversation-message-v1"
+DELIVERY_TIMING_SKILL_ID = "native-delivery-timing-v1"
 MAX_BODY_BYTES = 65536
-MAX_WIRE_BYTES = MAX_BODY_BYTES * 6 + 4096
+MAX_WIRE_BYTES = MAX_BODY_BYTES * 6 + 16384
 RECEIPT_STATES = frozenset({"waiting", "accepted", "queued", "uncertain", "not_sent"})
 RECEIPT_STAGES = frozenset({"relay", "native_host", "host_queue", "minis_scheduler", "external_service"})
 
@@ -18,7 +20,7 @@ def business_payload(source, text):
     if not isinstance(text, str) or not text.strip() or len(text.encode("utf8")) > MAX_BODY_BYTES:
         raise BridgeError("消息正文须非空且不超过64KiB")
     chat_ref(source)
-    alias = registration_alias(source.get("alias"))
+    alias = conversation_label(source.get("alias"), source)
     return {"message": text, "source": source["software"], "source_conversation": alias}
 
 
@@ -30,15 +32,31 @@ def encode_payload(payload):
         raise BridgeError("业务正文超过允许范围")
     if not isinstance(payload["source"], str) or not payload["source"] or len(payload["source"]) > 200:
         raise BridgeError("消息来源软件无效")
-    registration_alias(payload["source_conversation"])
+    conversation_label(payload["source_conversation"])
+    if (payload["source_conversation"].startswith("chat://")
+            and from_address(payload["source_conversation"])["software"] != payload["source"]):
+        raise BridgeError("来源对话地址与来源软件不匹配")
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if len(encoded.encode("utf8")) > MAX_WIRE_BYTES:
         raise BridgeError("业务消息包装超过上限")
     return encoded
 
 
-def request_hash(target, text):
-    return hashlib.sha256(compact({"target": chat_ref(target), "message": text}).encode("utf8")).hexdigest()
+def validate_delivery(delivery, wait_idle):
+    if delivery is not None and delivery not in ("insert", "wait"):
+        raise BridgeError("投递方式须为 insert 或 wait")
+    if delivery == "insert" and wait_idle:
+        raise BridgeError("insert 与正数等待秒数不能同时指定")
+
+
+def request_hash(target, text, *, delivery=None, wait_idle=0):
+    value = {"target": chat_ref(target), "message": text}
+    if isinstance(target, dict) and target.get("create_chat") is True:
+        value["operation"] = "create_chat"
+    if delivery is not None:
+        value["delivery"] = delivery
+        value["wait_idle"] = wait_idle
+    return hashlib.sha256(compact(value).encode("utf8")).hexdigest()
 
 
 def normalize_receipt(value):
@@ -80,6 +98,24 @@ def native_receipt(peer, result):
         if peer["software"] == "workbuddy" and result.get("route") == "native-queue":
             return {"state": "queued", "stage": "host_queue"}
     return {"state": "uncertain", "stage": "relay"}
+
+
+def native_receipt_allowed(software, receipt, *, authenticated_remote=False):
+    """Use a local trusted registry or the paired device's authorized handoff."""
+    from host_registry import NATIVE_SOFTWARE
+    from access_policy import valid_native_software
+    if (not valid_native_software(software)
+            or software not in NATIVE_SOFTWARE and authenticated_remote is not True):
+        return False
+    try:
+        checked = normalize_receipt(receipt)
+    except (BridgeError, TypeError):
+        return False
+    proof = checked["state"], checked["stage"]
+    builtins = {"minis": {("queued", "minis_scheduler")},
+                "codex": {("accepted", "native_host")},
+                "workbuddy": {("accepted", "native_host"), ("queued", "host_queue")}}
+    return proof in builtins.get(software, {("accepted", "native_host"), ("queued", "host_queue")})
 
 
 def message_summary(text):

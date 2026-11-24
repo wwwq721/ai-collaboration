@@ -14,7 +14,7 @@ import time
 from urllib.parse import quote
 import uuid
 
-from a2a_state import Limits
+from a2a_state import Limits, stored_bytes
 from workbuddy import BridgeError
 
 
@@ -36,15 +36,20 @@ def _chat_ref(value):
 
 
 def _peer_ref(value):
+    from chat_address import MAX_ADDRESS_LENGTH
     if not isinstance(value, dict):
         raise BridgeError("回件伙伴身份未登记")
     result = {key: value.get(key, "") for key in
               ("alias", "device_id", "software", "host_software", "conversation_id", "peer_id")}
-    if any(not isinstance(result[k], str) or not result[k] or len(result[k]) > 512
+    if any(not isinstance(result[k], str) or not result[k] or len(result[k]) > (MAX_ADDRESS_LENGTH if k == "alias" else 512)
            for k in ("alias", "device_id", "software")):
         raise BridgeError("回件伙伴身份未登记")
-    if any(not isinstance(v, str) or len(v) > 512 for v in result.values()):
+    if any(not isinstance(v, str) or len(v) > (MAX_ADDRESS_LENGTH if k == "alias" else 512) for k, v in result.items()):
         raise BridgeError("回件伙伴身份无效")
+    if value.get("native_chat") is True:
+        result["native_chat"] = True
+    if value.get("create_chat") is True:
+        result["create_chat"] = True
     return result
 
 
@@ -135,22 +140,26 @@ class PendingResults:
                     raise BridgeError("消息编号已属于其他身份")
                 return message_id
             active = db.execute("SELECT count(*) FROM pending_results WHERE state IN ('prepared','waiting','ready','dispatching')").fetchone()[0]
-            if active >= self.limits.max_active_tasks:
+            if not self.limits.native_v2 and active >= self.limits.max_active_tasks:
                 raise BridgeError("待回件任务已满，未发送新任务")
-            if db.execute("SELECT count(*) FROM pending_results").fetchone()[0] >= self.limits.max_metadata:
+            if not self.limits.native_v2 and db.execute("SELECT count(*) FROM pending_results").fetchone()[0] >= self.limits.max_metadata:
                 raise BridgeError("回件状态已达保留上限，未发送新任务")
+            self.limits.check_storage(db, self.path.parent, stored_bytes(message_id, origin_json, peer_json, notice))
             db.execute("INSERT INTO pending_results(id,origin,peer,state,notification_id,created,updated,deadline,next_poll) "
                        "VALUES(?,?,?,'prepared',?,?,?,?,?)",
                        (message_id, origin_json, peer_json, notice, now, now, now + self.timeout, now))
+            self.limits.check_storage(db, self.path.parent)
         return message_id
 
-    def prepare_message(self, origin, peer, message_id, text):
+    def prepare_message(self, origin, peer, message_id, text, *, delivery=None, wait_idle=0):
         from message_delivery import request_hash, message_summary
         origin, peer = _chat_ref(origin), _peer_ref(peer)
         target = dict(zip(("device_id", "software", "conversation_id"), _message_target(peer)))
+        if peer.get("create_chat") is True:
+            target["create_chat"] = True
         if not isinstance(message_id, str) or not 0 < len(message_id) <= 128:
             raise BridgeError("消息编号无效")
-        digest = request_hash(target, text)
+        digest = request_hash(target, text, delivery=delivery, wait_idle=wait_idle)
         origin_json = json.dumps(origin, ensure_ascii=True, sort_keys=True)
         peer_json = json.dumps(peer, ensure_ascii=True, sort_keys=True)
         notice = str(uuid.uuid5(uuid.NAMESPACE_URL, "ai-receipt:" + origin_json + ":" + message_id))
@@ -166,14 +175,17 @@ class PendingResults:
                     raise BridgeError("消息编号与原发送不符")
                 return message_id
             active = db.execute("SELECT count(*) FROM pending_results WHERE state IN ('prepared','waiting','ready','dispatching')").fetchone()[0]
-            if active >= self.limits.max_active_tasks:
+            if not self.limits.native_v2 and active >= self.limits.max_active_tasks:
                 raise BridgeError("等待确认的消息已满")
-            if db.execute("SELECT count(*) FROM pending_results").fetchone()[0] >= self.limits.max_metadata:
+            if not self.limits.native_v2 and db.execute("SELECT count(*) FROM pending_results").fetchone()[0] >= self.limits.max_metadata:
                 raise BridgeError("发送记录已达保留上限")
+            self.limits.check_storage(db, self.path.parent, stored_bytes(
+                message_id, origin_json, peer_json, notice, digest, message_summary(text)[:24]))
             db.execute("INSERT INTO pending_results(id,origin,peer,state,notification_id,created,updated,deadline,next_poll,mode,request_hash,summary) "
                        "VALUES(?,?,?,'prepared',?,?,?,?,?,'message',?,?)",
                        (message_id, origin_json, peer_json, notice, now, now, now + self.receipt_timeout, now,
                         digest, message_summary(text)[:24]))
+            self.limits.check_storage(db, self.path.parent)
         return message_id
 
     def latest_message(self, origin, peer):
@@ -305,9 +317,18 @@ class PendingResults:
             safe = {"state": "failed", "error": "远端回件超过正文上限，请核对原任务"}
         now = self.clock()
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            old = db.execute("SELECT result FROM pending_results WHERE id=? AND state IN ('prepared','waiting')",
+                             (job_id,)).fetchone()
+            if old is None:
+                return
+            encoded = json.dumps(safe, ensure_ascii=True)
+            self.limits.check_storage(db, self.path.parent,
+                                      len(encoded.encode("utf8")) - len((old["result"] or "").encode("utf8")))
             db.execute("UPDATE pending_results SET state='ready',result=?,result_at=?,updated=?,next_poll=? "
                        "WHERE id=? AND state IN ('prepared','waiting')",
-                       (json.dumps(safe, ensure_ascii=True), now, now, now, job_id))
+                       (encoded, now, now, now, job_id))
+            self.limits.check_storage(db, self.path.parent)
 
     def due(self, interval=3):
         now = self.clock()
@@ -347,10 +368,11 @@ class PendingResults:
             db.execute("UPDATE pending_results SET result=?,result_at=?,updated=? "
                        "WHERE state='ready' AND result_at<?",
                        (stale, now, now, now - self.limits.result_ttl_seconds))
-            db.execute("DELETE FROM pending_results WHERE id IN (SELECT id FROM pending_results "
-                       "WHERE state IN ('inline','not_sent','uncertain','receipt_done') OR (state='notified' AND cleanup_done=1) "
-                       "ORDER BY updated DESC LIMIT -1 OFFSET ?)",
-                       (self.limits.max_metadata,))
+            if not self.limits.native_v2:
+                db.execute("DELETE FROM pending_results WHERE id IN (SELECT id FROM pending_results "
+                           "WHERE state IN ('inline','not_sent','uncertain','receipt_done') OR (state='notified' AND cleanup_done=1) "
+                           "ORDER BY updated DESC LIMIT -1 OFFSET ?)",
+                           (self.limits.max_metadata,))
 
 
 def _peers_list(peers):
@@ -381,7 +403,8 @@ class ResultWatcher:
             raise _PeerIdentityError("原任务伙伴身份已变更，请核对配对")
         peer = candidates[0]
         from delivery_ticket import managed
-        if managed(self.local):
+        from chat_address import uses_upstream
+        if managed(self.local) or uses_upstream(self.local):
             from collaboration_client import central_peer
             return central_peer(self.local, peer)
         if peer.get("transport") == "a2a" and peer.get("software") != "a2a":
@@ -403,9 +426,10 @@ class ResultWatcher:
         peer = self._peer(job["peer"])
         credentials = self.local.get("a2a_credentials", {}).get(peer["alias"], {})
         from delivery_ticket import managed
-        if peer.get("local_a2a") and not managed(self.local):
+        from chat_address import uses_upstream
+        if peer.get("local_a2a") and not managed(self.local) and not uses_upstream(self.local):
             credentials = {"token": self.local.get("a2a", {}).get("tokens", {}).get("local", "")}
-        if managed(self.local):
+        if managed(self.local) or uses_upstream(self.local):
             from collaboration_client import source_token
             credentials = {"token": source_token(self.local, self.peers, job["origin"])}
         proxy = None
@@ -423,6 +447,15 @@ class ResultWatcher:
     async def _query_message(self, job):
         from a2a_client import query_receipt
         from collaboration_client import central_peer, source_token
+        from chat_address import enabled, peer_from_ref
+        if enabled(self.local) and job["peer"].get("native_chat") is True:
+            # The saved identity is the immutable target of this send. Never
+            # re-resolve it through the receiver's startup alias snapshot.
+            target = peer_from_ref(_message_target(job["peer"]), alias=job["peer"]["alias"])
+            peer = central_peer(self.local, target)
+            token = source_token(self.local, self.peers, job["origin"])
+            return await query_receipt({"local": self.local, "peer": peer, "token": token,
+                                        "origin": job["origin"]}, job)
         candidates = [p for p in self.peers if p.get("conversation_id") and _message_target(p) == _message_target(job["peer"])
                       and p.get("enabled", True) is True]
         if len(candidates) != 1:
@@ -522,7 +555,8 @@ class ResultWatcher:
 
     async def _report_notifications(self):
         from delivery_ticket import managed
-        if self.local.get("platform") != "minis" or not managed(self.local):
+        from chat_address import uses_upstream
+        if not uses_upstream(self.local) or not managed(self.local):
             return
         from device_receiver import report_notification
         for job in self.pending.notifications_to_report():
