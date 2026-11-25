@@ -72,12 +72,24 @@ def normalize_receipt(value):
     if state == "queued" and stage not in {"host_queue", "minis_scheduler", "external_service"}:
         raise BridgeError("排队位置无效", "uncertain")
     result = {"state": state, "stage": stage}
-    native_id = value.get("native_id")
-    if native_id is not None:
-        if not isinstance(native_id, str) or not native_id or len(native_id) > 200 or any(ord(c) < 32 for c in native_id):
-            raise BridgeError("原生收件标记无效", "uncertain")
-        result["native_id"] = native_id
+    for key in ("native_id", "native_request_id"):
+        native_id = value.get(key)
+        if native_id is not None:
+            if not isinstance(native_id, str) or not native_id or len(native_id) > 200 or any(ord(c) < 32 for c in native_id):
+                raise BridgeError("原生收件标记无效", "uncertain")
+            result[key] = native_id
     return result
+
+
+def activity_fields(value, *, matched_request=False):
+    """Keep only the optional, live observations supported by this adapter."""
+    fields = {}
+    if isinstance(value, dict):
+        if value.get("chat_state") in ("idle", "running"):
+            fields["chat_state"] = value["chat_state"]
+        if matched_request and value.get("progress") in ("processing", "completed"):
+            fields["progress"] = value["progress"]
+    return fields
 
 
 def native_receipt(peer, result):
@@ -94,7 +106,8 @@ def native_receipt(peer, result):
         if peer["software"] == "minis" and result.get("route") == "follow-up" and result.get("scheduled_task_id"):
             return normalize_receipt({"state": "queued", "stage": "minis_scheduler", "native_id": result["scheduled_task_id"]})
         if peer["software"] == "codex" and result.get("route") in {"start", "steer"} and result.get("turn_id"):
-            return normalize_receipt({"state": "accepted", "stage": "native_host", "native_id": result["turn_id"]})
+            return normalize_receipt({"state": "accepted", "stage": "native_host", "native_id": result["turn_id"],
+                                      "native_request_id": result.get("native_request_id") if result["route"] == "start" else None})
         if peer["software"] == "workbuddy" and result.get("route") == "native-queue":
             return {"state": "queued", "stage": "host_queue"}
     return {"state": "uncertain", "stage": "relay"}

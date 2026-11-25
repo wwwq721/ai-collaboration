@@ -201,7 +201,11 @@ const lib_exports = {handshake:async()=>({sdk})};
                                    "tags": {"ai_collaboration_create": MARKER}})
         self.assertNotIn("cwd", options)
         self.assertEqual(event["result"]["created_chat"], REF)
-        self.assertEqual(event["result"]["receipt"], {"state": "queued", "stage": "host_queue", "native_id": "fictional-queue"})
+        native_request_id = events[2]["args"][2]["_meta"]["codebuddy.ai/conversationRequestId"]
+        self.assertEqual(event["result"]["receipt"], {
+            "state": "queued", "stage": "host_queue", "native_id": "fictional-queue",
+            "native_request_id": native_request_id,
+        })
         self.assertEqual(json.loads(events[2]["args"][1][0]["text"]), PAYLOAD)
         self.assert_closed_before_output("result", 0)
 

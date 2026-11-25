@@ -101,10 +101,11 @@ def _host_routes(ipc, host_device):
 
 def _run_native(local, request):
     try:
+        timeout = 5 if request.get("observeStatus") else max(90, request["waitIdle"] + 100)
         process = subprocess.run(
             [local["node"], str(Path(__file__).with_name("workbuddy_sync.cjs"))],
             input=json.dumps(request), capture_output=True, text=True,
-            encoding="utf-8", timeout=max(90, request["waitIdle"] + 100),
+            encoding="utf-8", timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
         raise BridgeError("原生接口超时，先核对原聊天，未自动重发", "uncertain") from error
@@ -125,6 +126,8 @@ def _route_operation(local, request, routes):
     probe.update(mode="find_chats" if listing else "status", waitIdle=0)
     if listing:
         probe["query"] = request["query"]
+    elif mode == "status" and request.get("observeStatus"):
+        probe.update(observeStatus=True, messageId=request.get("messageId"))
     verified = []
     for route in routes:
         try:
@@ -154,7 +157,7 @@ def _route_operation(local, request, routes):
     return _run_native(local, {**request, **route})
 
 
-def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None, query=""):
+def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None, query="", *, observe=False):
     from delivery_ticket import managed_pc
     if mode not in {"send", "status", "find_chats", "create_chat"}:
         raise BridgeError("WorkBuddy 不支持该原生操作")
@@ -205,6 +208,8 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
     }
     if mode == "find_chats":
         request["query"] = query
+    if mode == "status" and observe:
+        request["observeStatus"] = True
     if guarded:
         from host_adapters import ChatRef
         port = local.get("a2a", {}).get("port", 8788)

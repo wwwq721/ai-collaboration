@@ -93,6 +93,16 @@ class ReceiverManagerTests(unittest.TestCase):
         stopped = receiver_manager.stop(self.root, timeout=8)
         self.assertEqual(stopped["action"], "stopped", stopped)
 
+    def test_pairing_start_waits_for_a_real_receiver_poll(self):
+        began = time.time()
+        try:
+            result = receiver_manager.start_and_confirm_poll(self.root, timeout=6)
+            self.assertTrue(result["authenticated_poll"], result)
+            self.assertGreaterEqual(result["last_successful_poll"], began)
+            self.assertTrue(self.polls)
+        finally:
+            receiver_manager.stop(self.root, timeout=8)
+
 
 if __name__ == "__main__":
     unittest.main()

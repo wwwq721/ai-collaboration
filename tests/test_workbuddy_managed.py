@@ -49,7 +49,8 @@ class NativeAdmissionTests(unittest.TestCase):
                       "consumePort": self.server.server_port, "target": {"device_id": "pc", "software": "workbuddy", "conversation_id": "wb"},
                       "permit": {"ticket": "fictional-once-ticket", "task_id": "task", "action": "task"}}
 
-    def run_broker(self, states=("idle",), outcome="accepted", wait=0, history="empty", close_mode="ok"):
+    def run_broker(self, states=("idle",), outcome="accepted", wait=0, history="empty", close_mode="ok",
+                   progress_entries=None):
         self.input["waitIdle"] = wait
         for path in (self.record, self.lifecycle):
             if path.exists():
@@ -75,6 +76,7 @@ const sdk = {request:async(channel, cmd, options)=>{
   if (cmd.type.endsWith(':inputHistory')) throw new Error('unsupported remote command');
   if (cmd.type.endsWith(':requests')) {
     reads++;
+     if (PROGRESS_ENTRIES !== null) return {payload:{success:true,result:{items:PROGRESS_ENTRIES}}};
     if (HISTORY==='lost' || (HISTORY==='delayed_lost' && reads===1)) throw new Error('fictional requests read failed');
     let entries = [];
     if (HISTORY!=='empty' && !(['delayed','delayed_lost'].includes(HISTORY) && reads<3)) {
@@ -100,7 +102,7 @@ if (CLOSE_MODE!=='missing') sdk.close = CLOSE_MODE==='invalid'?true:async()=>{
   lifecycle({type:'close-done'});
 };
 const lib_exports = {handshake:async()=>({sdk})};
-""".replace("STATES", json.dumps(states)).replace("RECORD", json.dumps(str(self.record))).replace("OUTCOME", json.dumps(outcome)).replace("HISTORY", json.dumps(history)).replace("LIFECYCLE", json.dumps(str(self.lifecycle))).replace("CLOSE_MODE", json.dumps(close_mode))
+ """.replace("STATES", json.dumps(states)).replace("RECORD", json.dumps(str(self.record))).replace("OUTCOME", json.dumps(outcome)).replace("HISTORY", json.dumps(history)).replace("LIFECYCLE", json.dumps(str(self.lifecycle))).replace("CLOSE_MODE", json.dumps(close_mode)).replace("PROGRESS_ENTRIES", json.dumps(progress_entries))
         fake.write_text(script, encoding="utf8")
         self.input["sdkFile"] = str(fake)
         result = subprocess.run(["node", str(Path(workbuddy.__file__).with_name("workbuddy_sync.cjs"))],
@@ -137,6 +139,29 @@ const lib_exports = {handshake:async()=>({sdk})};
         self.assertEqual(sends, [])
         self.assertEqual(self.received, [])
         self.assert_closed_before_output("result", 0)
+
+    def test_processing_requires_the_exact_streaming_request_and_real_model_activity(self):
+        native_id = "a" * 32
+        self.input.update(mode="status", messageId=native_id, observeStatus=True)
+        running = {"id": native_id, "state": "streaming",
+                   "assistantMessage": {"content": [{"type": "text", "text": "fictional draft"}]}}
+        cases = [([running], "processing"), ([{**running, "id": "b" * 32}], None),
+                 ([{**running, "id": "b" * 32}, {**running, "state": "completed"}], "completed"),
+                 ([{**running, "state": "cancelled"}], None), ([running, running], None),
+                 ([{**running, "assistantMessage": {"content": []}}], None)]
+        for entries, expected in cases:
+            with self.subTest(expected=expected, entries=entries):
+                event, commands, sends = self.run_broker(states=("working",), progress_entries=entries)
+                self.assertEqual(event["result"].get("progress"), expected)
+                self.assertEqual(event["result"]["chat_state"], "running")
+                self.assertNotIn("fictional draft", json.dumps(event))
+                self.assertEqual([cmd["type"] for cmd in commands], ["wb:conversations:get", "wb:conversations:requests"])
+                self.assertEqual(sends, [])
+                self.assertEqual(self.received, [])
+        event, commands, _ = self.run_broker(states=("idle",), progress_entries=[running])
+        self.assertNotIn("progress", event["result"])
+        self.assertEqual(event["result"]["chat_state"], "idle")
+        self.assertEqual([cmd["type"] for cmd in commands], ["wb:conversations:get", "wb:conversations:requests"])
 
     def test_send_success_and_failure_wait_for_async_close_without_retry(self):
         for outcome, state in (("accepted", "accepted"), ("writer_occupied", "not_sent"), ("lost", "uncertain")):
@@ -241,9 +266,10 @@ const lib_exports = {handshake:async()=>({sdk})};
     def test_confirmed_queue_receipt_matches_this_client_message(self):
         self.input["confirmDelivery"] = True
         event, commands, sends = self.run_broker(outcome="queued")
-        self.assertEqual(event["result"]["receipt"], {"state": "queued", "stage": "host_queue", "native_id": "queue"})
         self.assertEqual(len(sends), 1)
         options = sends[0]["args"][2]
+        self.assertEqual(event["result"]["receipt"], {"state": "queued", "stage": "host_queue", "native_id": "queue",
+                                                      "native_request_id": options["_meta"]["codebuddy.ai/conversationRequestId"]})
         self.assertEqual(options["clientRequestId"], self.input["messageId"])
         self.assertRegex(options["_meta"]["codebuddy.ai/conversationRequestId"], r"^[0-9a-f]{12}7[0-9a-f]{19}$")
         self.assertFalse(any(command["type"].endswith(":requests") for command in commands))

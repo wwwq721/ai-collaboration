@@ -233,7 +233,7 @@ class NativeClientIntegration(unittest.IsolatedAsyncioTestCase):
 
         with self.host(source), self.bridge_subprocess(), \
              patch.object(NativeAdapter, "_worker_sync", new=read_native_status), \
-             patch.object(NativeAdapter, "_verify_codex_source", autospec=True) as verify:
+             patch.object(NativeAdapter, "_verified_codex_cli", autospec=True) as verify:
             await asyncio.to_thread(send.run, {"to": to_address(target), "text": "side chat message"}, self.root)
             _, receipt = await self.settled(self.launches[0]["request"])
         self.assertEqual(receipt["state"], "accepted")

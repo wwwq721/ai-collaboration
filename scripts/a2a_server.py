@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import hmac
 import inspect
+from itertools import chain
 import json
 import logging
 import os
@@ -33,11 +34,12 @@ from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Mount, Route
 
 from a2a_state import Mailbox
+from device_pairing import live_device_tokens
 from device_queue import DeviceQueue
 from a2a_runtime import TemporaryTaskStore, cleanup_once, cleanup_loop, configure_logging
 from send import load_config
 from workbuddy import BridgeError
-from message_delivery import (DELIVERY_TIMING_SKILL_ID, MODE, SKILL_ID, business_payload, encode_payload,
+from message_delivery import (DELIVERY_TIMING_SKILL_ID, MODE, SKILL_ID, activity_fields, business_payload, encode_payload,
                               native_receipt, request_hash, validate_delivery)
 from chat_address import (enabled as native_enabled, from_address, peer_from_ref,
                           NATIVE_PATH, NATIVE_SKILL_ID, ORIGIN_HEADER)
@@ -71,10 +73,11 @@ class CallContext(ServerCallContextBuilder):
 
 
 class BearerAccess:
-    def __init__(self, app, tokens, limits, *, bridge=None, legacy_local_only=False):
+    def __init__(self, app, tokens, limits, *, bridge=None, legacy_local_only=False, device_tokens=None):
         self.app, self.tokens, self.limits = app, tokens, limits
         self.bridge = bridge
         self.legacy_local_only = legacy_local_only
+        self.device_tokens = device_tokens
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -90,9 +93,11 @@ class BearerAccess:
                     host == b"127.0.0.1" and not any(k == b"forwarded" or k.startswith(b"x-forwarded-") for k in headers)):
                 return await self.forward(scope, receive, send)
             return await JSONResponse({"error": "loopback_required"}, 403)(scope, receive, send)
-        presented = headers.get(b"authorization", b"").decode("latin1")
-        for name, token in self.tokens.items():
-            if hmac.compare_digest(presented, "Bearer " + token):
+        presented = headers.get(b"authorization", b"")
+        devices = self.device_tokens() if self.device_tokens else {}
+        device_credentials = (("device:" + device, token) for device, token in devices.items())
+        for name, token in chain(self.tokens.items(), device_credentials):
+            if hmac.compare_digest(presented, b"Bearer " + token.encode("utf-8")):
                 # Legacy local task callers have no original-chat identity. Keep
                 # that compatibility narrow; neither metadata nor proxy headers
                 # can turn a remote/device caller into a bound conversation.
@@ -525,17 +530,15 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     tokens = dict(config["tokens"])
     if any(name.startswith(("device:", "chat:", "origin:")) for name in tokens):
         raise ValueError("设备和原聊天身份使用保留前缀")
-    device_tokens = config.get("device_tokens", {})
-    for device_id, token in device_tokens.items():
-        if not isinstance(device_id, str) or not device_id or len(device_id) > 64 or "/" in device_id:
-            raise ValueError("配对设备编号无效")
-        tokens["device:" + device_id] = token
     managed = config.get("managed_ui") is True
     native_protocol = native_enabled(local)
     messages = config.get("message_delivery") is True or native_protocol
     if managed or messages:
         tokens.update({"chat:" + alias: token for alias, token in config.get("chat_tokens", {}).items()})
-    if not tokens or any(not isinstance(v, str) or len(v) < 32 for v in tokens.values()) or len(set(tokens.values())) != len(tokens):
+    if any(not isinstance(v, str) or len(v) < 32 for v in tokens.values()) or len(set(tokens.values())) != len(tokens):
+        raise ValueError("A2A 访问令牌未配置")
+    current_devices = live_device_tokens(root, config, frozenset(tokens.values()), refresh=native_protocol)
+    if not tokens and not config["device_tokens"]:
         raise ValueError("A2A 访问令牌未配置")
     host, port = config.get("host", "127.0.0.1"), config.get("port", 8788)
     if host != "127.0.0.1":
@@ -709,7 +712,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         if not peer.get("enabled", True) or (not external and peer["software"] not in {"codex", "workbuddy", "minis"}):
             continue
         remote = peer["device_id"] != local["device_id"]
-        if remote and not external and peer["device_id"] not in device_tokens:
+        if remote and not external and peer["device_id"] not in config["device_tokens"]:
             continue
         name = peer["alias"]
         prefix = "/agents/" + name
@@ -943,7 +946,12 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         message_id = request.path_params["message_id"]
         if len(message_id) > 128:
             return JSONResponse({"error": "not_found"}, 404)
-        receipt = await asyncio.to_thread(mailbox.receipt_for, owner_of(sender), message_id)
+        observe = native_protocol and request.query_params.get("include_progress") == "1"
+        receipt = await asyncio.to_thread(mailbox.receipt_for, owner_of(sender), message_id, include_delivery_id=observe)
+        if receipt is not None and observe:
+            delivery_id = receipt.pop("delivery_id")
+            if receipt["stage"] != "external_service":
+                receipt.update(await observe_delivery(receipt, delivery_id))
         if receipt is not None and request.query_params.get("include_result") == "1":
             receipt = {**receipt, "result": mailbox.external_result_for(owner_of(sender), message_id)}
         return JSONResponse(receipt if receipt is not None else {"error": "not_found"},
@@ -951,10 +959,29 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
 
     routes.append(Route("/collaboration/receipts/{message_id}", receipt_status, methods=["GET"]))
 
+    async def observe_delivery(receipt, delivery_id):
+        from host_adapters import get_adapter, observe_adapter
+        device_id, software, chat_id = receipt["target_ref"]
+        tracking = {}
+        if receipt["state"] in {"accepted", "queued"} and receipt.get("native_id"):
+            tracking = {key: receipt[key] for key in ("native_id", "native_request_id", "stage") if key in receipt}
+            tracking["delivery_id"] = delivery_id
+        try:
+            if device_id == local["device_id"]:
+                adapter = get_adapter(local, software, peers, root)
+                observed = await asyncio.wait_for(observe_adapter(adapter, chat_id, tracking), 9)
+            else:
+                observed = await devices.control(device_id, "observe_status", {
+                    "software": software, "conversation_id": chat_id, **tracking,
+                }, timeout=8)
+            return activity_fields(observed, matched_request=bool(tracking))
+        except Exception:
+            return {}  # An unavailable observation cannot change the receipt.
+
     async def health(request):
         info = {"service": "ai-collaboration-a2a"}
         if request.scope.get("a2a_caller") == "local":
-            info.update(instance=instance, agents=list(stores), pid=os.getpid())
+            info.update(instance=instance, agents=list(stores), pid=os.getpid(), device_pairing_ready=native_protocol)
         return JSONResponse(info)
 
     async def public_package(request):
@@ -977,7 +1004,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
 
     def authorized_device(request):
         device_id = request.path_params["device_id"]
-        return device_id if request.scope.get("a2a_caller") == "device:" + device_id and device_id in device_tokens else None
+        return device_id if request.scope.get("a2a_caller") == "device:" + device_id and device_id in config["device_tokens"] else None
 
     async def poll_device(request):
         device_id = authorized_device(request)
@@ -998,6 +1025,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                                              message_capable=(request.query_params.get("message_version") == "1"
                                                               or native_protocol and request.query_params.get("native_chat_protocol") == "2"),
                                              wait_capable=request.query_params.get("wait_delivery") == "1",
+                                              status_query=request.query_params.get("status_query") == "1",
                                              **({"native_chat_protocol": 2} if native_protocol and request.query_params.get("native_chat_protocol") == "2" else {}))
             if result["state"] != "empty" or time.monotonic() >= until or await request.is_disconnected():
                 return JSONResponse(result, headers={"Cache-Control": "no-store"})
@@ -1028,7 +1056,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         device_id = authorized_device(request)
         if bridge and device_id is None:
             bound = request.scope.get("collaboration_source")
-            if bound and bound["device_id"] == request.path_params["device_id"] and bound["device_id"] in device_tokens:
+            if bound and bound["device_id"] == request.path_params["device_id"] and bound["device_id"] in config["device_tokens"]:
                 device_id = bound["device_id"]
         if not device_id:
             return JSONResponse({"error": "forbidden"}, 403)
@@ -1118,7 +1146,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
 
         async def notification(request):
             source = request.scope.get("collaboration_source")
-            if not source or source["device_id"] != request.path_params["device_id"] or source["device_id"] not in device_tokens:
+            if not source or source["device_id"] != request.path_params["device_id"] or source["device_id"] not in config["device_tokens"]:
                 return JSONResponse({"error": "forbidden"}, 403)
             try:
                 bridge.reported_notice(source, await request.json())
@@ -1139,7 +1167,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 raise ValueError()
             device_id, software = data["device_id"], data["software"]
             if (not isinstance(device_id, str) or not device_id
-                    or device_id != local["device_id"] and device_id not in device_tokens
+                    or device_id != local["device_id"] and device_id not in config["device_tokens"]
                     or not valid_native_software(software)):
                 raise ValueError()
             return device_id, software
@@ -1230,7 +1258,8 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     app.state.cleaner = cleaner
     app.state.policy, app.state.bridge = policy, bridge
     app.state.delivery_locks = delivery_locks
-    return BearerAccess(app, tokens, mailbox.limits, bridge=bridge, legacy_local_only=not bool(public_base))
+    return BearerAccess(app, tokens, mailbox.limits, bridge=bridge, legacy_local_only=not bool(public_base),
+                        device_tokens=current_devices)
 
 
 def main():

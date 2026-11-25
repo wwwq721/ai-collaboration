@@ -87,6 +87,23 @@ def broadcast(change, tid=TID, version=11):
 
 
 class CanonicalHistoryTests(unittest.TestCase):
+    def test_only_bound_messages_follow_a_matched_turn(self):
+        original = turn(status="inProgress", text=None)
+        change = snapshot(original, runtime="active")
+        first = {"native_id": TURN, "delivery_id": CUID}
+        later = {"native_id": TURN, "delivery_id": "later-message"}
+        self.assertEqual(ipc.observe_status(change, first), {"chat_state": "running", "progress": "processing"})
+        self.assertEqual(ipc.observe_status(change, later), {"chat_state": "running"})
+        original["items"].append({"type": "userMessage", "id": "later-message"})
+        self.assertEqual(ipc.observe_status(change, later)["progress"], "processing")
+        original["status"] = "completed"
+        manual = turn(ident="manual", cuid="manual-input", status="inProgress", text=None)
+        for identity in (first, later):
+            self.assertEqual(ipc.observe_status(snapshot(original, manual, runtime="active"), identity),
+                             {"chat_state": "running", "progress": "completed"})
+        original["status"] = "interrupted"
+        self.assertEqual(ipc.observe_status(snapshot(original), first), {"chat_state": "idle"})
+
     def test_extract_completed_canonical_turn(self):
         self.assertEqual(ipc._extract_turn_text(snapshot(turn()), CUID), "fresh answer")
 
@@ -322,7 +339,8 @@ class ProtocolCompatibilityTests(unittest.TestCase):
         result = self.invoke_delivery(client, events)
         from message_delivery import native_receipt
         self.assertEqual(native_receipt({"software": "codex"}, result), {
-            "state": "accepted", "stage": "native_host", "native_id": "fixture-new-turn"})
+            "state": "accepted", "stage": "native_host", "native_id": "fixture-new-turn",
+            "native_request_id": writes[-1]["params"]["turnStart"]["request"]["clientUserMessageId"]})
         self.permission.assert_called_once()
         self.assertEqual(events, ["thread-owner-discovery", "thread-stream-following-changed",
                                   "consume-permit", "thread-stream-following-changed",
@@ -662,6 +680,114 @@ class RouteTests(unittest.TestCase):
             client.start_turn(TID, "reply", self.OWNER)
         self.assertNotIsInstance(caught.exception, ipc.NotSentError)
         client.request.assert_called_once()
+
+class OfficialQueueTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from a2a_state import Limits, Mailbox
+        from message_delivery import encode_payload, request_hash
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.local = {"device_id": "pc", "a2a": {"native_chat_protocol": 2}}
+        self.chat_id = "00000000-0000-4000-8000-000000000120"
+        self.peer = {"software": "codex", "device_id": "pc", "conversation_id": self.chat_id}
+        self.task_id = "00000000-0000-4000-8000-000000000123"
+        self.payload = {"message": "fixture external text & echo", "source": "workbuddy",
+                        "source_conversation": "chat://pc/workbuddy/source"}
+        self.body = encode_payload(self.payload)
+        self.mailbox = Mailbox(self.root, Limits.from_local(self.local))
+        self.mailbox.claim_message(
+            self.task_id, "Codex", self.chat_id, "fixture-owner", "fixture-message", "fixture-instance",
+            ["pc", "workbuddy", "source"], self.peer,
+            request_hash(self.peer, self.payload["message"]),
+        )
+
+    def claim_once(self, *args):
+        with self.mailbox.connect() as db:
+            claimed = db.execute("UPDATE replies SET issued_at=created WHERE task_id=? AND issued_at IS NULL",
+                                 (self.task_id,))
+            self.assertEqual(claimed.rowcount, 1)
+        return {"task_id": self.task_id, "action": "task", "allow_busy": True}
+
+    def submit(self, *, stdout=None, exit_code=0):
+        import send
+        client = ipc.CodexIpc()
+        error = FakePipeError("fixture pipe absent")
+        error.winerror = 2
+        response = types.SimpleNamespace(
+            stdout=stdout if stdout is not None else f"Queued message fixture-queue-id for thread {self.chat_id}.\n",
+            returncode=exit_code,
+        )
+        with mock.patch.dict(sys.modules, {"codex_ipc": ipc}), \
+             mock.patch.object(ipc, "CodexIpc", return_value=client), \
+             mock.patch.object(client, "connect", side_effect=error), \
+             mock.patch("host_adapters.NativeAdapter._verified_codex_cli", new=mock.AsyncMock(return_value="fixture-codex")), \
+             mock.patch("delivery_ticket.consume_local", side_effect=self.claim_once) as consume, \
+             mock.patch.object(send.subprocess, "run", return_value=response) as queue:
+            self.consume = consume
+            self.queue = queue
+            return send.codex_invoke(self.local, self.peer, "send", self.body, self.task_id, "A2A", 0,
+                                     permit={"ticket": "fixture"}, root=self.root)
+
+    def test_exact_queue_receipt_and_external_payload_only_from_bound_chat(self):
+        import send
+        from a2a_state import read_codex_input
+        from message_delivery import native_receipt, native_receipt_allowed
+        from workbuddy import BridgeError
+
+        receipt = native_receipt(self.peer, self.submit())
+        self.assertEqual(receipt, {"state": "queued", "stage": "host_queue", "native_id": "fixture-queue-id"})
+        self.assertFalse(native_receipt_allowed("codex", receipt, authenticated_remote=True))
+        self.consume.assert_called_once()
+        self.queue.assert_called_once()
+        command = self.queue.call_args.args[0]
+        self.assertEqual(command[:4], ["fixture-codex", "queue", "--thread", self.chat_id])
+        self.assertIn(self.task_id, command[5])
+        self.assertNotIn(self.payload["message"], command[5])
+        self.assertEqual(read_codex_input(self.root, self.chat_id, self.task_id), self.payload)
+        with self.assertRaises(BridgeError):
+            read_codex_input(self.root, str(uuid.uuid4()), self.task_id)
+        self.mailbox.record_delivery(self.task_id, receipt)
+        self.assertEqual(read_codex_input(self.root, self.chat_id, self.task_id), self.payload)
+        with mock.patch.object(send, "ROOT", self.root), \
+             mock.patch.dict(os.environ, {"CODEX_THREAD_ID": self.chat_id}), \
+             mock.patch.object(sys, "argv", ["send.py", "--receive", self.task_id]), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(send.main(), 0)
+            self.assertEqual(json.loads(output.getvalue()), self.payload)
+        self.mailbox.cleanup(now=self.mailbox.row(self.task_id)["codex_input_expires"] + 1)
+        with self.assertRaises(BridgeError):
+            read_codex_input(self.root, self.chat_id, self.task_id)
+
+    def test_ambiguous_ack_keeps_payload_and_does_not_retry(self):
+        from a2a_state import read_codex_input
+        from workbuddy import BridgeError
+        with self.assertRaises(BridgeError) as error:
+            self.submit(stdout=f"Queued message fixture-queue-id for thread {uuid.uuid4()}.\n")
+        self.assertEqual(error.exception.state, "uncertain")
+        self.queue.assert_called_once()
+        self.consume.assert_called_once()
+        self.assertEqual(read_codex_input(self.root, self.chat_id, self.task_id), self.payload)
+
+    def test_permission_error_and_explicit_idle_wait_do_not_fall_back(self):
+        import send
+        from workbuddy import BridgeError
+        for code, wait in ((5, 0), (2, 5)):
+            client = ipc.CodexIpc()
+            error = FakePipeError("fixture failed connect")
+            error.winerror = code
+            with self.subTest(winerror=code, wait_idle=wait), \
+                 mock.patch.dict(sys.modules, {"codex_ipc": ipc}), \
+                 mock.patch.object(ipc, "CodexIpc", return_value=client), \
+                 mock.patch.object(client, "connect", side_effect=error), \
+                 mock.patch.object(send, "_queue_codex_input") as fallback:
+                with self.assertRaises(BridgeError):
+                    send.codex_invoke(self.local, self.peer, "send", self.body, self.task_id,
+                                      "A2A", wait, root=self.root)
+                fallback.assert_not_called()
+
 
 class CommandLineTests(unittest.TestCase):
     def test_missing_thread_is_rejected_before_connecting_to_any_chat(self):

@@ -7,11 +7,11 @@ import re
 import shutil
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from workbuddy import BridgeError
-from message_delivery import normalize_receipt
+from message_delivery import encode_payload, normalize_receipt
 
 
 @dataclass(frozen=True)
@@ -84,6 +84,26 @@ def stored_bytes(*values):
     return 512 + sum(len(str(value).encode("utf8")) for value in values if value is not None)
 
 
+def read_codex_input(root, chat_id, task_id):
+    """Read only the pending external input of the current Codex chat."""
+    path = Path(root) / "runtime/a2a-mailbox.db"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            row = db.execute(
+                "SELECT codex_input FROM replies WHERE task_id=? AND mode='message' "
+                "AND issued_at IS NOT NULL AND codex_input_expires>? "
+                "AND json_extract(target_ref,'$[1]')='codex' AND json_extract(target_ref,'$[2]')=?",
+                (task_id, time.time(), chat_id),
+            ).fetchone()
+        if row and row[0]:
+            payload = json.loads(row[0])
+            encode_payload(payload)
+            return payload
+    except (OSError, ValueError, sqlite3.Error) as error:
+        raise BridgeError("无法读取本原聊天的协作来信") from error
+    raise BridgeError("本原聊天没有这条来信，或来信已过期")
+
+
 class Mailbox:
     def __init__(self, root, limits=None):
         self.limits = limits or Limits.from_root(root)
@@ -111,11 +131,12 @@ class Mailbox:
                                ("notice_id", "TEXT"), ("notice_state", "TEXT"),
                                ("mode", "TEXT NOT NULL DEFAULT 'legacy'"),
                                ("request_hash", "TEXT"), ("receipt_state", "TEXT"),
-                               ("receipt_stage", "TEXT"), ("native_id", "TEXT"),
+                               ("receipt_stage", "TEXT"), ("native_id", "TEXT"), ("native_request_id", "TEXT"),
                                ("external_result", "TEXT"), ("external_result_at", "REAL"),
                                ("external_result_state", "TEXT"),
                                ("operation", "TEXT NOT NULL DEFAULT 'deliver'"),
-                               ("create_marker", "TEXT")]:
+                               ("create_marker", "TEXT"), ("codex_input", "TEXT"),
+                               ("codex_input_expires", "REAL")]:
                 if name not in columns:
                     db.execute("ALTER TABLE replies ADD COLUMN " + name + " " + kind)
             columns = {r[1] for r in db.execute("PRAGMA table_info(outgoing)")}
@@ -212,19 +233,43 @@ class Mailbox:
             self.limits.check_storage(db, self.path.parent)
             return dict(db.execute("SELECT * FROM replies WHERE task_id=?", (task_id,)).fetchone()), True
 
+    def queue_codex_input(self, task_id, target, text):
+        from access_policy import chat_ref
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.limits.check_storage(db, self.path.parent, len(text.encode("utf8")))
+            updated = db.execute(
+                "UPDATE replies SET codex_input=?,codex_input_expires=? "
+                "WHERE task_id=? AND mode='message' AND operation='deliver' AND target_ref=? "
+                "AND issued_at IS NOT NULL AND state='waiting' AND receipt_state='waiting' AND codex_input IS NULL",
+                (text, time.time() + self.limits.metadata_ttl_seconds, task_id, json.dumps(chat_ref(target))),
+            )
+            if updated.rowcount != 1:
+                raise BridgeError("Codex 来信与本次已许可的原聊天投递不符")
+
+    def discard_codex_input(self, task_id):
+        with self.connect() as db:
+            db.execute("UPDATE replies SET codex_input=NULL,codex_input_expires=NULL WHERE task_id=?", (task_id,))
+
     @staticmethod
     def _receipt_result(row):
         result = {"message_id": row["message_id"], "target_ref": json.loads(row["target_ref"]),
                   "state": row["receipt_state"] or "waiting", "stage": row["receipt_stage"] or "relay"}
-        if row["native_id"]:
-            result["native_id"] = row["native_id"]
+        for key in ("native_id", "native_request_id"):
+            if row[key]:
+                result[key] = row[key]
         return result
 
-    def receipt_for(self, owner, message_id):
+    def receipt_for(self, owner, message_id, *, include_delivery_id=False):
         with self.connect() as db:
             row = db.execute("SELECT * FROM replies WHERE owner=? AND message_id=? AND mode='message'",
                              (owner, message_id)).fetchone()
-            return self._receipt_result(row) if row else None
+            if not row:
+                return None
+            receipt = self._receipt_result(row)
+            if include_delivery_id:
+                receipt["delivery_id"] = row["task_id"]
+            return receipt
 
     def _record_delivery(self, db, row, receipt):
         """Update using the caller's transaction, including an authenticated device ACK."""
@@ -232,9 +277,7 @@ class Mailbox:
             raise BridgeError("消息收件记录不存在")
         receipt = normalize_receipt(receipt)
         current = row["receipt_state"] or "waiting"
-        old = {"state": current, "stage": row["receipt_stage"] or "relay"}
-        if row["native_id"]:
-            old["native_id"] = row["native_id"]
+        old = normalize_receipt(self._receipt_result(row))
         if current in {"accepted", "queued", "not_sent"}:
             if receipt["state"] in {"waiting", "uncertain"}:
                 return self._receipt_result(row)
@@ -248,9 +291,9 @@ class Mailbox:
         state = {"accepted": "done", "queued": "done", "not_sent": "failed",
                  "uncertain": "uncertain", "waiting": "waiting"}[receipt["state"]]
         finished = None if state == "waiting" else time.time()
-        db.execute("UPDATE replies SET receipt_state=?,receipt_stage=?,native_id=?,state=?,"
+        db.execute("UPDATE replies SET receipt_state=?,receipt_stage=?,native_id=?,native_request_id=?,state=?,"
                    "finished=coalesce(finished,?),result=NULL WHERE task_id=?",
-                   (receipt["state"], receipt["stage"], receipt.get("native_id"), state,
+                   (receipt["state"], receipt["stage"], receipt.get("native_id"), receipt.get("native_request_id"), state,
                     finished, row["task_id"]))
         return self._receipt_result(db.execute("SELECT * FROM replies WHERE task_id=?", (row["task_id"],)).fetchone())
 
@@ -412,6 +455,7 @@ class Mailbox:
         now = time.time() if now is None else now
         with self.connect() as db:
             self._expire_external_results(db, now)
+            db.execute("UPDATE replies SET codex_input=NULL,codex_input_expires=NULL WHERE codex_input_expires<=?", (now,))
             # Upgrade old completed records without retaining their plaintext.
             db.execute("UPDATE replies SET finished=created WHERE state<>'waiting' AND finished IS NULL")
             rows = db.execute("SELECT task_id,result FROM replies WHERE state<>'waiting' AND result IS NOT NULL AND finished<?",

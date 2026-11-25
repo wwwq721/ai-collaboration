@@ -344,6 +344,7 @@ class Receiver:
         if self.native_v2:
             parameters["native_chat_protocol"] = 2
             parameters["wait_delivery"] = 1
+            parameters["status_query"] = 1
         return self._request("GET", "/next?" + urlencode(parameters), timeout=wait + 10)
 
     def _receipt(self, delivery_id):
@@ -670,6 +671,21 @@ class Receiver:
         with self._db() as db:
             db.execute("UPDATE control_receipts SET acked=1 WHERE control_id=?", (control_id,))
 
+    async def _observe_status(self, adapter, data):
+        from host_adapters import observe_adapter
+        chat_id = data["conversation_id"]
+        tracking = {}
+        if "delivery_id" in data:
+            row = self._receipt(data["delivery_id"])
+            if row and row["conversation_id"] == chat_id and row["mode"] == "message" and row["receipt"]:
+                receipt = json.loads(row["receipt"])
+                keys = ("native_id", "native_request_id", "stage")
+                if all(receipt.get(key) == data.get(key) for key in keys):
+                    tracking = {key: data[key] for key in (*keys, "delivery_id") if key in data}
+        return {"device_id": self.local["device_id"], "software": data["software"], "conversation_id": chat_id,
+                **({"delivery_id": tracking["delivery_id"]} if tracking else {}),
+                **await observe_adapter(adapter, chat_id, tracking)}
+
     def process_control(self, request):
         from device_queue import DeviceQueue
         from a2a_state import stored_bytes
@@ -711,6 +727,8 @@ class Receiver:
                     result = adapter.find_chats(data["query"])
                 elif operation == "verify_target":
                     result = adapter.verify_target(data["conversation_id"])
+                elif operation == "observe_status":
+                    result = self._observe_status(adapter, data)
                 else:
                     result = adapter.capabilities()
                 result = self._resolve_result(result)

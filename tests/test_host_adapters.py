@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -93,6 +94,27 @@ class IdentityTests(unittest.TestCase):
 
 
 class SoftwarePathUseTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Codex desktop extracts its CLI on Windows")
+    def test_codex_desktop_cli_discovery_without_background_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdata = Path(tmp).resolve()
+            install = appdata / "OpenAI" / "Codex" / "bin"
+            previous = install / "1111111111111111" / "codex.exe"
+            current = install / "2222222222222222" / "codex.exe"
+            unrelated = install / "unverified" / "codex.exe"
+            for index, executable in enumerate((previous, current, unrelated), 1):
+                executable.parent.mkdir(parents=True)
+                executable.touch()
+                os.utime(executable.parent, (index, index))
+            adapter = hosts.get_adapter({"device_id": "fictional-pc"}, "codex", {}, appdata)
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(appdata)}), \
+                 mock.patch.object(shutil, "which", return_value=None):
+                self.assertEqual(adapter._codex_executable(), str(current))
+                current.unlink()
+                self.assertEqual(adapter._codex_executable(), str(previous))
+                previous.unlink()
+                self.assertIsNone(adapter._codex_executable())
+
     def test_workbuddy_success_records_install_directory_once_across_chats(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -484,7 +506,8 @@ class NativeV2DirectoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_codex_missing_reader_path_is_explicitly_incomplete(self):
         adapter = hosts.get_adapter(self.local(), "codex", {})
-        with mock.patch.object(hosts.shutil, "which", return_value=None), \
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}), \
+             mock.patch.object(hosts.shutil, "which", return_value=None), \
              mock.patch.object(asyncio, "create_subprocess_exec") as launch:
             result = await adapter.find_chats()
         self.assertEqual(result["chats"], [])

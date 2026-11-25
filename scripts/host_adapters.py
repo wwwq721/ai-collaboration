@@ -154,7 +154,7 @@ class NativeAdapter:
             except BridgeError:
                 if self.software != "codex":
                     raise
-                asyncio.run(self._verify_codex_source(chat_id))
+                asyncio.run(self._verified_codex_cli(chat_id))
             return chat_id
         self._registered_peer(chat_id)
         return chat_id
@@ -233,9 +233,24 @@ class NativeAdapter:
 
     def _codex_executable(self):
         executable = self.local.get("codex_cli") or shutil.which("codex")
-        if not isinstance(executable, str) or not executable:
+        if isinstance(executable, str) and executable:
+            return str(Path(shutil.which(executable) or executable).resolve())
+        appdata = os.environ.get("LOCALAPPDATA")
+        if os.name != "nt" or not appdata or not Path(appdata).is_absolute():
             return None
-        return str(Path(shutil.which(executable) or executable).resolve())
+        # The desktop extracts its versioned CLI outside the background task's
+        # PATH. Only consider the actual per-user Codex installation directory.
+        install = (Path(appdata) / "OpenAI" / "Codex" / "bin").resolve()
+        candidates = []
+        try:
+            for candidate in install.glob("*/codex.exe"):
+                if not re.fullmatch(r"[0-9a-f]{16}", candidate.parent.name):
+                    continue
+                if candidate.resolve() == candidate and candidate.is_file():
+                    candidates.append((candidate.parent.stat().st_mtime_ns, candidate))
+        except OSError:
+            return None
+        return str(max(candidates)[1]) if candidates else None
 
     @asynccontextmanager
     async def _codex_app_server(self, executable, *, request_timeout=30, response_limit=4 * 1024 * 1024):
@@ -283,21 +298,21 @@ class NativeAdapter:
                     pass
                 await process.wait()
 
-    async def _verify_codex_source(self, chat_id):
-        # The ID still comes from the current host invocation. A saved side
-        # chat can prove its own existence without a renderer owning it.
+    async def _verified_codex_cli(self, chat_id):
+        """Prove a stored thread by its exact ID without taking its writer lock."""
         executable = self._codex_executable()
         if executable is None:
-            raise BridgeError("Codex 发件原聊天未获核验。本机 Codex 命令行不可用")
+            raise BridgeError("Codex 原聊天未获核验。本机 Codex 命令行不可用")
         try:
             async with self._codex_app_server(executable, request_timeout=10, response_limit=512 * 1024) as rpc:
                 result = await rpc("thread/read", {"threadId": chat_id, "includeTurns": False})
             thread = result.get("thread")
             if not isinstance(thread, dict) or thread.get("id") != chat_id or thread.get("turns", []) != []:
-                raise ValueError("invalid source metadata")
+                raise ValueError("invalid thread metadata")
         except Exception as error:
-            raise BridgeError("Codex 发件原聊天未获只读核验，未发信") from error
+            raise BridgeError("Codex 原聊天未获只读核验，未发信") from error
         await asyncio.to_thread(self._remember_path, "directory_cli", executable, "native_cli")
+        return executable
 
     async def _codex_chats(self, query):
         # Official thread/list uses indexed metadata with useStateDbOnly.
@@ -459,13 +474,16 @@ class NativeAdapter:
             raise BridgeError("原生目标核验辅助进程未获确认（" + type(error).__name__ + "）") from error
         return self._worker_result(process.stdout, process.returncode, mode)
 
-    async def _dispatch(self, peer, mode, text="", message_id=None, source="", wait_idle=0, permit=None):
+    async def _dispatch(self, peer, mode, text="", message_id=None, source="", wait_idle=0, permit=None,
+                        observation=None):
         self._validate(peer, mode, text, message_id, source, wait_idle)
         if self.local.get("platform") == "minis":
             return await asyncio.to_thread(self.invoke, peer, mode, text, message_id, source, wait_idle, permit)
         # The A2A SDK interpreter may not have pywin32. Windows native work
         # therefore uses the already configured, tested helper interpreter.
         request = self._worker_request(peer, mode, text, message_id, source, wait_idle, permit)
+        if observation is not None:
+            request["observation"] = observation
         python = self._helper_python()
         try:
             process = await asyncio.create_subprocess_exec(
@@ -476,8 +494,9 @@ class NativeAdapter:
         except Exception as error:
             raise BridgeError("无法启动原生辅助进程") from error
         try:
+            timeout = 8 if observation is not None else wait_idle + 120
             stdout, _ = await asyncio.wait_for(
-                process.communicate(json.dumps(request).encode("utf8")), wait_idle + 120,
+                process.communicate(json.dumps(request).encode("utf8")), timeout,
             )
         except (TimeoutError, asyncio.CancelledError) as error:
             try:
@@ -493,6 +512,29 @@ class NativeAdapter:
     async def status(self, chat_id):
         peer = self._addressed_peer(chat_id) if chat_address.enabled(self.local) else self._registered_peer(chat_id)
         return await self._dispatch(peer, "status")
+
+    async def observe_status(self, chat_id, tracking):
+        peer = self._addressed_peer(chat_id)
+        if self.local.get("platform") == "minis":
+            return await asyncio.to_thread(self.read_status, peer, tracking)
+        return await self._dispatch(peer, "status", observation=tracking)
+
+    def read_status(self, peer, tracking):
+        """Read the host on its own device, without dispatching any message."""
+        self._validate(peer, "status", "", None, "", 0)
+        if self.software == "workbuddy":
+            import workbuddy
+            native_id = tracking.get("native_request_id")
+            if tracking.get("stage") == "native_host":
+                native_id = tracking.get("native_id")
+            return workbuddy.invoke(self.local, peer, "status", message_id=native_id, observe=True)
+        if self.software == "codex":
+            from send import codex_invoke
+            return codex_invoke(self.local, peer, "status", "", None, "", 0, root=self.root, observation=tracking)
+        result = self.invoke(peer, "status")
+        if type(result.get("busy")) is bool:
+            result["chat_state"] = "running" if result["busy"] else "idle"
+        return result
 
     def wait_for_idle(self, chat_id, seconds):
         if self.software != "minis":
@@ -530,6 +572,18 @@ def get_adapter(local, software, peers=None, root=None):
            ("capabilities", "current_chat", "find_chats", "verify_target", "deliver")):
         raise BridgeError("可信原生适配器缺少必需的原聊天接口")
     return adapter
+
+
+async def observe_adapter(adapter, chat_id, tracking):
+    """The optional observer leaves absent host capabilities and evidence blank."""
+    from message_delivery import activity_fields
+    observer = getattr(adapter, "observe_status", None)
+    if not callable(observer):
+        return {}
+    result = observer(chat_id, tracking)
+    if inspect.isawaitable(result):
+        result = await result
+    return activity_fields(result, matched_request=bool(tracking))
 
 
 async def deliver_local(root, local, peers, origin, text, message_id,

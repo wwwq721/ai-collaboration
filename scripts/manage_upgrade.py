@@ -38,7 +38,7 @@ ROOT_PUBLIC = frozenset({"SKILL.md", "send.ps1", "send.sh", "a2a.ps1", "setup.ps
                          "程序修改说明.md"})
 SCRIPT_NAMES = frozenset({
     "a2a_client.py", "a2a_launch.py", "a2a_runtime.py", "a2a_server.py", "a2a_state.py",
-    "a2a_transport.py", "access_policy.py", "codex_ipc.py", "collaboration_client.py",
+    "a2a_transport.py", "access_policy.py", "codex_ipc.py", "collaboration_client.py", "device_pairing.py",
     "chat_address.py", "host_registry.py",
     "delivery_ticket.py", "device_queue.py", "device_receiver.py", "host_adapters.py", "managed_egress.py", "minis.py", "message_delivery.py",
     "network_transport.py", "receiver_manager.py", "receiver.sh", "result_watcher.py", "send.py",
@@ -277,8 +277,8 @@ def build(source, baseline=None, target="mobile", version=None, output=None, bas
     return {"sha256": digest(data), "target": target, "version": version, "files": len(files)}
 
 
-def portable(source, output, replace=False):
-    """Build a clean migration archive, with only generated unverified identity templates."""
+def portable(source, output, replace=False, *, target="desktop"):
+    """Build a clean package for desktop migration or fresh phone pairing."""
     source = safe_root(source)
     output = Path(output).absolute()
     for part in (output, *output.parents):
@@ -287,18 +287,20 @@ def portable(source, output, replace=False):
     if output.suffix.lower() != ".zip" or (output.exists() and (not replace or not output.is_file() or output.stat().st_nlink != 1)):
         raise UpgradeError("portable output must be a new ZIP, or explicitly --replace a regular ZIP")
     payload = {}
-    for name in sorted(allowed("desktop")):
-        body, _ = read_public(source, name, "desktop")
+    for name in sorted(allowed(target)):
+        body, _ = read_public(source, name, target)
         if body is None:
             raise UpgradeError("portable source is missing required public file: " + name)
         payload[name] = body
-    # Generate from constants. Never inspect an installed identity or configuration.
-    payload["local.example.json"] = json_bytes(LOCAL_TEMPLATE)
-    payload["peers.json"] = json_bytes(PEERS_TEMPLATE)
-    manifest = {"format": 1, "kind": "portable", "target": "desktop",
-                "files": {name: digest(body) for name, body in payload.items()},
-                "templates": {"local.example.json": "模板：在新设备本机填写，不能沿用旧机配置或凭据",
-                              "peers.json": "虚构模板：示例聊天已停用且未核验，必须替换设备及原聊天身份、配对后核验"}}
+    templates = {}
+    if target == "desktop":
+        # Generate from constants. Never inspect an installed identity or configuration.
+        payload["local.example.json"] = json_bytes(LOCAL_TEMPLATE)
+        payload["peers.json"] = json_bytes(PEERS_TEMPLATE)
+        templates = {"local.example.json": "模板：在新设备本机填写，不能沿用旧机配置或凭据",
+                     "peers.json": "虚构模板：示例聊天已停用且未核验，必须替换设备及原聊天身份、配对后核验"}
+    manifest = {"format": 1, "kind": "portable", "target": target,
+                "files": {name: digest(body) for name, body in payload.items()}, "templates": templates}
     content = io.BytesIO()
     with zipfile.ZipFile(content, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(PORTABLE_MANIFEST, json_bytes(manifest))
@@ -541,6 +543,7 @@ def main(argv=None):
             p.add_argument("--source", required=True)
             p.add_argument("--output", required=True)
             p.add_argument("--replace", action="store_true")
+            p.add_argument("--target", default="desktop", choices=("desktop", "mobile"))
         if command in ("build", "verify", "prepare", "apply", "inventory"):
             p.add_argument("--target", required=True, choices=("desktop", "mobile"))
         if command in ("verify", "prepare", "apply"):

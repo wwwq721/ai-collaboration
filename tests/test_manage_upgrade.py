@@ -87,7 +87,7 @@ class UpgradeTests(unittest.TestCase):
     def test_mobile_and_desktop_exclude_retired_ui(self):
         manifest,payload=upgrade.verify(self.package,self.sha,"mobile")
         self.assertEqual(set(payload),upgrade.allowed("mobile"))
-        self.assertEqual(len(payload), 39)
+        self.assertEqual(set(payload), upgrade.allowed("mobile"))
         manuals = {"SKILL.md", "程序修改说明.md"}
         self.assertLessEqual(manuals, set(payload))
         self.assertNotIn("使用说明.md", payload)
@@ -209,6 +209,20 @@ class UpgradeTests(unittest.TestCase):
         self.assertTrue(all(not (root / name).exists() for name in upgrade.MCP_FALLBACK_FILES))
         self.assertTrue(upgrade.MCP_FALLBACK_FILES.isdisjoint(upgrade.allowed('desktop')))
 
+    def test_mobile_portable_is_ready_for_fresh_pairing(self):
+        (self.source / "local.json").write_text("fictional private device key", encoding="utf-8")
+        (self.source / "peers.json").write_text("fictional private chat", encoding="utf-8")
+        output = self.base / "mobile.zip"
+        result = upgrade.portable(self.source, output, target="mobile")
+        with zipfile.ZipFile(output) as archive:
+            manifest = json.loads(archive.read(upgrade.PORTABLE_MANIFEST))
+            self.assertEqual(manifest["target"], "mobile")
+            self.assertEqual(result["templates"], [])
+            self.assertEqual(set(archive.namelist()), upgrade.allowed("mobile") | {upgrade.PORTABLE_MANIFEST})
+            for name, sha in manifest["files"].items():
+                self.assertEqual(upgrade.digest(archive.read(name)), sha)
+            self.assertIn("scripts/device_pairing.py", manifest["files"])
+
     def test_dormant_archive_rejects_private_paths_and_corrupted_hashes(self):
         for name in ('local.json', 'runtime/private.db', '.mcp-env/private', '../private'):
             with self.subTest(name=name):
@@ -225,7 +239,7 @@ class UpgradeTests(unittest.TestCase):
             upgrade.portable(self.source, self.base / 'bad-portable.zip')
         # Phones do not inspect or carry a dormant desktop-only archive.
         result = upgrade.build(self.source, self.installed, 'mobile', 'phone', self.base / 'phone-only.zip')
-        self.assertEqual(result['files'], 39)
+        self.assertEqual(result['files'], len(upgrade.allowed("mobile")))
 
     @unittest.skipUnless(os.name=='nt','PowerShell Pack is Windows-specific')
     def test_powershell_pack_uses_portable_with_fictional_root(self):

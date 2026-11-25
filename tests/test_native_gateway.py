@@ -23,6 +23,7 @@ from a2a_state import Mailbox
 from a2a_runtime import TemporaryTaskStore
 from chat_address import NATIVE_PATH, NATIVE_SKILL_ID, ORIGIN_HEADER, from_address, peer_from_ref, to_address
 from delivery_ticket import text_hash
+from device_pairing import PairingError, decode_key, issue
 from device_queue import DeviceQueue
 from managed_bridge import ManagedBridge, notice_id_for, owner_of
 from message_delivery import DELIVERY_TIMING_SKILL_ID
@@ -398,6 +399,40 @@ class NativeGateway(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.json()["chats"][0]["conversation_id"], "found")
                 self.assertFalse(result.json()["complete"])
 
+    async def test_new_pairing_key_authenticates_without_restart_and_preserves_existing_device(self):
+        prepared = []
+        device_id = issue(self.root, prepared.append, ready=lambda config: None)
+        key = decode_key(prepared[0])
+        self.assertEqual(key["base_url"], self.public)
+        self.assertEqual(key["device_id"], device_id)
+        self.tokens["new-device"] = key["token"]
+        query = "?wait=0&policy=2&native_chat_protocol=2"
+        async with self.http("new-device", public=True) as device, self.http("phone", public=True) as old:
+            self.assertEqual((await device.get(f"/devices/{device_id}/next" + query)).json()["state"], "empty")
+            self.assertEqual((await device.get("/devices/phone/next" + query)).status_code, 403)
+            self.assertEqual((await old.get("/devices/phone/next" + query)).json()["state"], "empty")
+            self.assertEqual((await device.get("/health")).json(), {"service": "ai-collaboration-a2a"})
+            async with self.http("new-device", ref("phone", "minis", "spoofed"), public=True) as forged:
+                reply = await forged.post("/collaboration/capabilities", json={"device_id": "pc", "software": "codex"})
+                self.assertEqual(reply.status_code, 403)
+            path = self.root / "local.json"
+            path.write_text(json.dumps(self.local), encoding="utf8")
+            self.assertEqual((await device.get(f"/devices/{device_id}/next" + query)).status_code, 401)
+            self.assertEqual((await old.get("/devices/phone/next" + query)).status_code, 200)
+        async with self.http("local") as manager:
+            self.assertIs((await manager.get("/health")).json()["device_pairing_ready"], True)
+
+    async def test_failed_key_copy_restores_device_configuration(self):
+        config = self.root / "local.json"
+        original = config.read_bytes()
+
+        def copy_fails(_):
+            raise OSError("fake clipboard failure")
+
+        with self.assertRaises(PairingError):
+            issue(self.root, copy_fails, ready=lambda current: None)
+        self.assertEqual(config.read_bytes(), original)
+
     async def test_device_reply_and_notification_reuse_request_origin(self):
         target = ref("phone", "minis", "actual-receiver")
         sibling = ref("phone", "minis", "other-receiver")
@@ -474,6 +509,34 @@ class NativeGateway(unittest.IsolatedAsyncioTestCase):
         async with self.http("local", ref(software=source["software"])) as local_unknown:
             self.assertEqual((await local_unknown.get(NATIVE_PATH + "/.well-known/agent-card.json")).status_code, 403)
 
+    async def test_live_processing_is_optional_and_owned_by_the_original_sender(self):
+        source = ref("phone", "minis", "progress-origin")
+        target = ref(software="workbuddy", conversation="progress-target")
+        async with self.sdk(source, "phone", public=True) as (sdk, _):
+            message_id, task = await self.submit(sdk, target)
+            await self.terminal(sdk, task.id)
+        path = "/collaboration/receipts/" + message_id
+        query = path + "?include_progress=1"
+        check = AsyncMock(side_effect=[{"chat_state": "running", "progress": "processing"},
+                                       {"chat_state": "running", "progress": "completed"},
+                                       BridgeError("not available")])
+        adapter = type("Adapter", (), {"observe_status": check})()
+        with patch("host_adapters.get_adapter", return_value=adapter):
+            async with self.http("phone", {**source, "conversation_id": "sibling"}, public=True) as other:
+                self.assertEqual((await other.get(query)).status_code, 404)
+            async with self.http("phone", source, public=True) as caller:
+                original = (await caller.get(path)).json()
+                self.assertEqual(original["state"], "accepted")
+                check.assert_not_awaited()
+                progress = (await caller.get(query)).json()
+                self.assertEqual(progress, {**original, "chat_state": "running", "progress": "processing"})
+                check.assert_awaited_once_with("progress-target", {"native_id": "fixture-native", "stage": "native_host",
+                                                                  "delivery_id": task.id})
+                self.assertEqual((await caller.get(query)).json(), {**original, "chat_state": "running", "progress": "completed"})
+                self.assertEqual((await caller.get(query)).json(), original)
+                self.assertEqual((await caller.get(path)).json(), original)
+        self.assertEqual(len(self.calls), 1)
+
     async def test_capabilities_and_interface_schema_are_source_authenticated_and_public_only(self):
         source = ref(conversation="source")
         adapter = type("Adapter", (), {"capabilities": lambda this: {
@@ -526,6 +589,10 @@ class NativeGateway(unittest.IsolatedAsyncioTestCase):
             def deliver(self, chat_id, text, message_id, source="", wait_idle=0, permit=None):
                 native_calls.append((chat_id, message_id))
                 return {"state": "accepted", "receipt": {"state": "accepted", "stage": "native_host", "native_id": "remote-native"}}
+            def observe_status(self, chat_id, tracking):
+                if chat_id != target["conversation_id"] or tracking.get("native_id") != "remote-native":
+                    raise AssertionError("must observe the accepted native request")
+                return {"chat_state": "running", "progress": "completed", "preview": "synthetic-private-history"}
         @contextmanager
         def remote_registry():
             with registry._LOCK:
@@ -582,7 +649,22 @@ class NativeGateway(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await phone.post("/devices/phone/ack", json=acknowledgement)).status_code, 200)
                     done = await self.terminal(sdk, task.id)
                 self.assertEqual(MessageToDict(done.metadata)["collaboration_receipt"]["state"], "accepted")
-                self.assertEqual((await caller.get("/collaboration/receipts/" + message_id)).status_code, 200)
+                path = "/collaboration/receipts/" + message_id + "?include_progress=1"
+                original = (await caller.get(path)).json()  # The old poll did not offer status queries.
+                self.assertEqual(original["state"], "accepted")
+                self.assertNotIn("chat_state", original)
+                poll = "/devices/phone/next?policy=2&native_chat_protocol=2&status_query=1"
+                await phone.get(poll + "&wait=0")
+                with patch("host_adapters.get_adapter", side_effect=blocked):
+                    pending = asyncio.create_task(caller.get(path))
+                    observation = (await phone.get(poll + "&wait=2")).json()
+                self.assertEqual(observation["operation"], "observe_status")
+                with remote_registry():
+                    await asyncio.to_thread(remote.process_control, observation)
+                body = json.loads(opener.requests[-1][0].data)
+                self.assertNotIn("preview", body["result"])
+                self.assertEqual((await phone.post("/devices/phone/control/result", json=body)).status_code, 200)
+                self.assertEqual((await pending).json(), {**original, "chat_state": "running", "progress": "completed"})
             self.assertEqual(native_calls, [(target["conversation_id"], task.id)])
         self.assertNotIn(software, registry.NATIVE_SOFTWARE)
 

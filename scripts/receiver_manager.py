@@ -154,13 +154,33 @@ def stop(root=ROOT, timeout=40):
     return {**current, "action": "stopping"}
 
 
+def start_and_confirm_poll(root, timeout=45):
+    """Confirm a successful network poll after this invocation."""
+    started_at = time.time()
+    current = start(root)
+    deadline = time.monotonic() + timeout
+    while True:
+        polled = current.get("last_successful_poll")
+        if current.get("running") and type(polled) in (int, float) and polled >= started_at:
+            return {**current, "authenticated_poll": True}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or current.get("state") in {"failed", "stopping"}:
+            return {**current, "authenticated_poll": False}
+        time.sleep(min(0.25, remaining))
+        current = status(root)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("start", "status", "stop"))
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--confirm-poll", action="store_true", help="启动并等待一次新的认证轮询")
     args = parser.parse_args(argv)
+    if args.confirm_poll and args.action != "start":
+        parser.error("--confirm-poll 只适用于 start")
     try:
-        result = {"start": start, "status": status, "stop": stop}[args.action](args.root)
+        action = start_and_confirm_poll if args.confirm_poll else {"start": start, "status": status, "stop": stop}[args.action]
+        result = action(args.root)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except BridgeError as error:

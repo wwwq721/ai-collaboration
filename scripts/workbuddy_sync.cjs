@@ -179,6 +179,9 @@ async function main() {
       }
     }
     if (!["status", "send", "create_chat"].includes(input.mode)) throw new Error("不支持该原生操作");
+    const observeStatus = input.mode === "status" && input.observeStatus === true;
+    const checkProgress = observeStatus && typeof input.messageId === "string" &&
+      /^[0-9a-f]{32}$/.test(input.messageId);
     const until = Date.now() + input.waitIdle * 1000;
     let snapshot;
     let createMarker;
@@ -206,7 +209,9 @@ async function main() {
       device_id: input.target.device_id, software: "workbuddy", conversation_id: input.conversationId,
     }} : result;
     do {
-      if (!snapshot) snapshot = await request("wb:conversations:get", [input.conversationId]);
+      if (!snapshot) {
+        snapshot = await request("wb:conversations:get", [input.conversationId], observeStatus ? 1800 : 40000);
+      }
       if (snapshot?.info?.id !== input.conversationId) {
         throw new Error("返回的聊天编号不匹配，未发信");
       }
@@ -222,7 +227,28 @@ async function main() {
       snapshot = undefined;
     } while (true);
     if (input.mode === "status") {
-      return { state: snapshot.info.state, title: snapshot.info.title };
+      const result = { state: snapshot.info.state, title: snapshot.info.title };
+      if (observeStatus && ["working", "planning"].includes(snapshot.info.state)) result.chat_state = "running";
+      if (observeStatus && snapshot.info.state === "idle") result.chat_state = "idle";
+      if (checkProgress) {
+        try {
+          const history = await request("wb:conversations:requests", [input.conversationId, 0, 24], 2000);
+          const matches = Array.isArray(history?.items) ? history.items.filter(entry => entry?.id === input.messageId) : [];
+          const entry = matches.length === 1 ? matches[0] : null;
+          const content = entry?.assistantMessage?.content;
+          if (entry?.state === "completed") {
+            result.progress = "completed";
+          } else if (result.chat_state === "running" && entry?.state === "streaming" && Array.isArray(content) && content.some(block =>
+            (block?.type === "text" && typeof block.text === "string" && block.text.trim()) ||
+            (block?.type === "tool" && typeof block.toolCallId === "string" && block.toolCallId)
+          )) {
+            result.progress = "processing";
+          }
+        } catch (_) {
+          // An unavailable live observation does not change the delivery receipt.
+        }
+      }
+      return result;
     }
     if (input.managed && !creating) await consumePermission(input);
     // A timeout after this point is ambiguous. Never automatically publish again.
@@ -243,7 +269,7 @@ async function main() {
     if (receipt?.disposition === "queued" && typeof receipt.item?.id === "string" &&
         receipt.item.id && receipt.item.clientRequestId === input.messageId) {
       return finish({state: "accepted", route: "native-queue",
-        receipt: {state: "queued", stage: "host_queue", native_id: receipt.item.id}});
+        receipt: {state: "queued", stage: "host_queue", native_id: receipt.item.id, native_request_id: admission}});
     }
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await new Promise(resolve => setTimeout(resolve, 250));

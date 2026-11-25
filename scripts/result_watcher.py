@@ -188,12 +188,16 @@ class PendingResults:
             self.limits.check_storage(db, self.path.parent)
         return message_id
 
-    def latest_message(self, origin, peer):
+    def latest_message(self, origin, peer, message_id=None):
         self.cleanup()
         origin_json = json.dumps(_chat_ref(origin), ensure_ascii=True, sort_keys=True)
         with self.connect() as db:
-            rows = db.execute("SELECT * FROM pending_results WHERE mode='message' AND origin=? ORDER BY created DESC,rowid DESC",
-                              (origin_json,)).fetchall()
+            if message_id is None:
+                rows = db.execute("SELECT * FROM pending_results WHERE mode='message' AND origin=? "
+                                  "ORDER BY created DESC,rowid DESC", (origin_json,))
+            else:
+                rows = db.execute("SELECT * FROM pending_results WHERE mode='message' AND origin=? AND id=?",
+                                  (origin_json, message_id))
             for row in rows:
                 decoded = self._decode(row)
                 if _message_target(decoded["peer"]) == _message_target(peer):

@@ -365,6 +365,7 @@ class NativeReceiverTests(unittest.TestCase):
         self.receiver.poll(0)
         self.assertIn("native_chat_protocol=2", self.opener.requests[0][0].full_url)
         self.assertIn("wait_delivery=1", self.opener.requests[0][0].full_url)
+        self.assertIn("status_query=1", self.opener.requests[0][0].full_url)
 
     def test_directory_control_uses_adapter_and_strips_history_without_business_invocation(self):
         async def find(query):

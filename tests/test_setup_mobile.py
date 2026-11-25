@@ -8,6 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import setup_mobile
+from device_pairing import PairingError, encode_key
 
 
 class SetupMobileTests(unittest.TestCase):
@@ -107,6 +108,54 @@ class SetupMobileTests(unittest.TestCase):
             self.assertTrue(result["config_ready"])
             self.assertFalse(result["network_paired"])
             self.assertFalse(result["receiver_running"])
+
+    def test_pair_creates_configuration_and_reuses_key_until_first_poll(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            address = "https://pc.example.ts.net:18443"
+            token = "s" * 43
+            key = encode_key("device-new", address, token)
+            pending = subprocess.CompletedProcess([], 0, '{"running":true,"authenticated_poll":false}', "")
+            ready = subprocess.CompletedProcess([], 0, '{"running":true,"authenticated_poll":true}', "")
+            with (mock.patch.object(setup_mobile, "_sdk_status", side_effect=[False, True]),
+                  mock.patch.object(setup_mobile, "install_client") as install,
+                  mock.patch.object(setup_mobile.shutil, "which", return_value="minis-fixture-tool"),
+                  mock.patch.object(setup_mobile.subprocess, "run", side_effect=[pending, ready]) as launch):
+                self.assertFalse(setup_mobile.pair(root, key)["paired"])
+                saved = (root / "local.json").read_bytes()
+                self.assertTrue(setup_mobile.pair(root, key)["paired"])
+                self.assertEqual((root / "local.json").read_bytes(), saved)
+            install.assert_called_once_with(root.resolve())
+            command = launch.call_args.args[0]
+            self.assertIn("--confirm-poll", command)
+            self.assertNotIn(key, command)
+            self.assertNotIn(token, command)
+            local = json.loads(saved)
+            self.assertEqual(local["device_id"], "device-new")
+            self.assertEqual(local["network"], {"base_url": address, "token": token,
+                "native_chat_protocol": 2, "mode": "paired_ip", "server_port": 18443,
+                "device_dns_name": "pc.example.ts.net", "server_dns_name": "pc.example.ts.net"})
+            self.assertEqual(json.loads((root / "peers.json").read_bytes()), {"version": 1, "peers": {}})
+            self.assertFalse((root / ".managed-setup.lock").exists())
+
+    def test_pair_rejects_invalid_or_different_key_without_writes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            malformed = encode_key("device-new", "https://user:dummy@center.example.test/", "a" * 43)
+            with self.assertRaises(PairingError):
+                setup_mobile.pair(root, malformed)
+            self.assertEqual(list(root.iterdir()), [])
+            setup_mobile.initialize(root, device_id="existing", network={"base_url": "https://center.example.test",
+                                    "token": "a" * 43, "native_chat_protocol": 2})
+            local_before = (root / "local.json").read_bytes()
+            peers_before = (root / "peers.json").read_bytes()
+            other_key = encode_key("other", "https://center.example.test", "b" * 43)
+            with mock.patch.object(setup_mobile, "install_client") as install:
+                with self.assertRaises(setup_mobile.SetupError):
+                    setup_mobile.pair(root, other_key)
+                install.assert_not_called()
+            self.assertEqual((root / "local.json").read_bytes(), local_before)
+            self.assertEqual((root / "peers.json").read_bytes(), peers_before)
 
 
 if __name__ == "__main__":

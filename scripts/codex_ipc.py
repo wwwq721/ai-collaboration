@@ -61,6 +61,30 @@ def _items(turn):
     return list(items.values()) if isinstance(items, dict) else items
 
 
+def observe_status(snapshot, tracking):
+    state = snapshot.get("conversationState") or {}
+    runtime = (state.get("threadRuntimeStatus") or {}).get("type")
+    result = {"chat_state": "running" if runtime == "active" else "idle"} if runtime in {"active", "idle"} else {}
+    delivery_id, turn_id = tracking.get("delivery_id"), tracking.get("native_id")
+    if not delivery_id or not turn_id:
+        return result
+    matches = [turn for turn in _turns(snapshot) if isinstance(turn, dict) and turn.get("turnId") == turn_id]
+    if len(matches) != 1:
+        return result
+    turn = matches[0]
+    # A confirmed newly opened turn has its own admission ID. A steer must
+    # independently appear in the existing turn before we attribute its work.
+    belongs = (tracking.get("native_request_id") == delivery_id
+               or (turn.get("params") or {}).get("clientUserMessageId") == delivery_id
+               or any(isinstance(item, dict) and item.get("type") == "userMessage"
+                      and item.get("id") == delivery_id for item in _items(turn)))
+    if belongs and turn.get("status") == "completed":
+        result["progress"] = "completed"
+    elif belongs and runtime == "active" and turn.get("status") == "inProgress":
+        result["progress"] = "processing"
+    return result
+
+
 def _apply_patch(document, patch):
     """Apply the add/remove/replace patches emitted by the desktop's state store."""
     path = patch.get("path")

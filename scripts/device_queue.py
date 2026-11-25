@@ -47,6 +47,9 @@ class DeviceQueue:
                 CREATE INDEX IF NOT EXISTS device_control_pending
                     ON device_controls(device_id,state,created);
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(device_protocols)")}
+            if "status_query" not in columns:
+                db.execute("ALTER TABLE device_protocols ADD COLUMN status_query INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def control_data(operation, data):
@@ -54,19 +57,31 @@ class DeviceQueue:
         from access_policy import valid_native_software
         fields = {"find_chats": {"software", "query"},
                   "verify_target": {"software", "conversation_id"},
+                  "observe_status": {"software", "conversation_id", "native_id", "native_request_id", "stage", "delivery_id"},
                   "capabilities": {"software"}}
         if not isinstance(operation, str) or operation not in fields or not isinstance(data, dict) or set(data) - fields[operation]:
             raise BridgeError("设备查询操作或字段无效")
         if not valid_native_software(data.get("software")):
             raise BridgeError("设备查询软件标识无效")
         checked = {"software": data["software"]}
-        key = "query" if operation == "find_chats" else "conversation_id" if operation == "verify_target" else None
+        key = "query" if operation == "find_chats" else "conversation_id" if operation in {"verify_target", "observe_status"} else None
         if key is not None:
             value = data.get(key, "")
             if (not isinstance(value, str) or len(value) > 200 or any(ord(c) < 32 for c in value)
                     or key == "conversation_id" and not value.strip()):
                 raise BridgeError("设备查询参数无效")
             checked[key] = value
+        if operation == "observe_status" and set(data) - set(checked):
+            if data.get("stage") not in ("native_host", "host_queue", "minis_scheduler"):
+                raise BridgeError("设备状态查询缺少有效收件位置")
+            checked["stage"] = data["stage"]
+            for name in ("delivery_id", "native_id", "native_request_id"):
+                if name == "native_request_id" and name not in data:
+                    continue
+                value = data.get(name)
+                if not isinstance(value, str) or not 0 < len(value) <= 200 or any(ord(c) < 32 for c in value):
+                    raise BridgeError("设备状态查询缺少已核验的原生编号")
+                checked[name] = value
         return checked
 
     @staticmethod
@@ -105,6 +120,16 @@ class DeviceQueue:
             safe = {**ref, "exists": True}
             if isinstance(result.get("title"), str):
                 safe["title"] = result["title"][:512]
+        elif operation == "observe_status":
+            from message_delivery import activity_fields
+            ref = ref_dict(result)
+            if (ref["device_id"] != device_id or ref["software"] != data["software"]
+                    or ref["conversation_id"] != data["conversation_id"]):
+                raise BridgeError("设备状态查询结果的聊天身份不符")
+            matched = ("delivery_id" in data and result.get("delivery_id") == data["delivery_id"])
+            safe = {**ref, **activity_fields(result, matched_request=matched)}
+            if matched:
+                safe["delivery_id"] = data["delivery_id"]
         elif operation == "capabilities":
             fields = {"software", "available", "target_original_chat", "idle_wake", "busy_policy",
                       "status_supported", "native_idempotency", "software_version", "verified_at", "scope",
@@ -158,11 +183,13 @@ class DeviceQueue:
         encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         with self.mailbox.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            protocol = db.execute("SELECT native_chat_protocol,updated FROM device_protocols WHERE device_id=?", (device_id,)).fetchone()
+            protocol = db.execute("SELECT native_chat_protocol,updated,status_query FROM device_protocols WHERE device_id=?", (device_id,)).fetchone()
             if not protocol or protocol[0] != 2:
                 raise BridgeError("设备尚未通过认证轮询声明原生聊天协议v2，请升级并启动收件器")
             if protocol[1] < now - 90:
                 raise BridgeError("设备收件器最近没有在线轮询，请恢复后再查询")
+            if operation == "observe_status" and not protocol[2]:
+                raise BridgeError("设备收件器尚未声明状态查询能力")
             self.mailbox.limits.check_storage(db, self.mailbox.path.parent,
                                              stored_bytes(control_id, device_id, operation, encoded))
             db.execute("INSERT INTO device_controls(control_id,device_id,operation,data,state,created,expires_at) "
@@ -263,19 +290,21 @@ class DeviceQueue:
             self.mailbox.limits.check_storage(db, self.mailbox.path.parent)
 
     def next(self, device_id, now=None, *, can_offer=None, message_capable=False, native_chat_protocol=None,
-             wait_capable=False):
+              wait_capable=False, status_query=False):
         now = time.time() if now is None else now
         with self.mailbox.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             v2 = self.mailbox.limits.native_v2 and type(native_chat_protocol) is int and native_chat_protocol == 2
             if self.mailbox.limits.native_v2:
-                db.execute("INSERT INTO device_protocols(device_id,native_chat_protocol,updated) VALUES(?,?,?) "
-                           "ON CONFLICT(device_id) DO UPDATE SET native_chat_protocol=excluded.native_chat_protocol,updated=excluded.updated",
-                           (device_id, 2 if v2 else 1, now))
+                db.execute("INSERT INTO device_protocols(device_id,native_chat_protocol,updated,status_query) VALUES(?,?,?,?) "
+                           "ON CONFLICT(device_id) DO UPDATE SET native_chat_protocol=excluded.native_chat_protocol,"
+                           "updated=excluded.updated,status_query=excluded.status_query",
+                           (device_id, 2 if v2 else 1, now, int(v2 and status_query is True)))
             if v2:
                 control = db.execute("SELECT control_id,operation,data,expires_at FROM device_controls "
-                                     "WHERE device_id=? AND state='queued' AND expires_at>? ORDER BY created,rowid LIMIT 1",
-                                     (device_id, now)).fetchone()
+                                      "WHERE device_id=? AND state='queued' AND expires_at>? "
+                                      "AND (?=1 OR operation!='observe_status') ORDER BY created,rowid LIMIT 1",
+                                      (device_id, now, int(status_query is True))).fetchone()
                 if control:
                     db.execute("UPDATE device_controls SET state='offered' WHERE control_id=?", (control["control_id"],))
                     return {"state": "control", "control_id": control["control_id"], "operation": control["operation"],

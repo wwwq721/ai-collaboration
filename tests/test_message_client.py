@@ -93,6 +93,50 @@ class MessageClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.pending().latest_message(SOURCE, {**self.peer, "conversation_id": "different"}))
         self.assertNotEqual(self.pending().latest_message(SOURCE, self.peer)["id"], other)
 
+    async def test_status_shows_live_processing_without_storing_it_as_a_receipt(self):
+        key = self.prepare()
+        request = {**self.request(key=key), "mode": "status"}
+        receipt = {"state": "accepted", "stage": "native_host", "message_id": key,
+                   "target_ref": ["pc", "workbuddy", "target"], "native_id": "native-request"}
+        queries = []
+
+        def respond(http_request):
+            queries.append(http_request.url.params.get("include_progress"))
+            observation = {"progress": "processing"} if len(queries) == 1 else {}
+            return httpx.Response(200, json={**receipt, **observation})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            self.assertEqual((await a2a_client.exchange_message(request, None, http))["state"], "processing")
+            self.assertEqual(self.pending().receipt_status(key)["state"], "accepted")
+            self.assertEqual((await a2a_client.exchange_message(request, None, http))["state"], "accepted")
+        self.assertEqual(queries, ["1", "1"])
+
+    async def test_two_sends_to_one_target_can_have_independent_status(self):
+        first = self.prepare("first original message")
+        self.now[0] += 1
+        second = self.prepare("second original message")
+        request = {**self.request(), "mode": "status"}
+        sibling = self.prepare("other source", source={**SOURCE, "conversation_id": "sibling"})
+        looked_up = []
+
+        def respond(http_request):
+            key = http_request.url.path.rsplit("/", 1)[1]
+            looked_up.append(key)
+            base = {"target_ref": ["pc", "workbuddy", "target"], "message_id": key, "chat_state": "running"}
+            if key == first:
+                return httpx.Response(200, json={**base, "state": "accepted", "stage": "native_host",
+                                                 "native_id": "first-native", "progress": "completed"})
+            return httpx.Response(200, json={**base, "state": "queued", "stage": "host_queue"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            current = await a2a_client.exchange_message(request, None, http)
+            previous = await a2a_client.exchange_message({**request, "lookup_id": first}, None, http)
+            missing = await a2a_client.exchange_message({**request, "lookup_id": sibling}, None, http)
+        self.assertEqual((current["state"], current["chat_state"]), ("queued", "running"))
+        self.assertEqual((previous["state"], previous["chat_state"]), ("completed", "running"))
+        self.assertEqual(missing["state"], "not_found")
+        self.assertEqual(looked_up, [second, first])
+
     async def test_send_is_prepared_before_post_and_carries_no_old_task_context(self):
         request = self.request()
         seen = []

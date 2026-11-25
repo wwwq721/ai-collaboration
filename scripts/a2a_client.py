@@ -72,10 +72,10 @@ def continuity_key(peer):
     )
 
 
-async def query_receipt(request, job, http=None):
+async def query_receipt(request, job, http=None, *, include_progress=False):
     """Read one sender-owned receipt. An absent record never proves non-delivery."""
     from collaboration_client import validate_central
-    from message_delivery import normalize_receipt
+    from message_delivery import activity_fields, normalize_receipt
     from result_watcher import _message_target
     from chat_address import uses_upstream
     local, peer = request["local"], request["peer"]
@@ -83,6 +83,8 @@ async def query_receipt(request, job, http=None):
     base = (local.get("network", {}).get("base_url", "") if uses_upstream(local)
             else "http://127.0.0.1:" + str(local.get("a2a", {}).get("port", 8788)))
     url = base.rstrip("/") + "/collaboration/receipts/" + quote(job["id"], safe="")
+    if include_progress:
+        url += "?include_progress=1"
     if http is None:
         options = {}
         if local.get("network", {}).get("mode") == "paired_ip":
@@ -98,7 +100,7 @@ async def query_receipt(request, job, http=None):
                    **source_headers(local, job["origin"])}
         async with httpx.AsyncClient(headers=headers,
                                      timeout=20, trust_env=False, follow_redirects=False, **options) as client:
-            return await query_receipt(request, job, client)
+            return await query_receipt(request, job, client, include_progress=include_progress)
     from chat_address import source_headers
     response = await http.get(url, headers={"Authorization": "Bearer " + request["token"],
                                           **source_headers(local, job["origin"])})
@@ -111,7 +113,13 @@ async def query_receipt(request, job, http=None):
     if (not isinstance(result, dict) or result.get("target_ref") != _message_target(job["peer"])
             or result.get("message_id", job["id"]) != job["id"]):
         raise ValueError("receipt does not belong to this target/message")
-    return normalize_receipt(result)
+    receipt = normalize_receipt(result)
+    if include_progress:
+        receipt.update(activity_fields(result, matched_request=(
+            result.get("message_id") == job["id"] and receipt["state"] in {"accepted", "queued"}
+            and bool(receipt.get("native_id"))
+        )))
+    return receipt
 
 
 async def exchange_message(request, client, http):
@@ -131,17 +139,25 @@ async def exchange_message(request, client, http):
     http.headers.update(source_headers(local, sender))
     pending = PendingResults(Path(request["root"]))
     if request["mode"] == "status":
-        job = pending.latest_message(request["origin"], peer)
+        lookup_id = request.get("lookup_id")
+        job = pending.latest_message(request["origin"], peer, lookup_id)
         if job is None:
+            if lookup_id:
+                return {"state": "not_found", "to": peer["alias"]}
             return {"state": "ready", "to": peer["alias"]}
         try:
-            receipt = await query_receipt(request, job, http)
+            receipt = await query_receipt(request, job, http, include_progress=True)
         except Exception:
             receipt = job["receipt"] or {"state": "waiting", "stage": "relay"}
         if receipt["state"] == "waiting" and pending.clock() >= job["deadline"]:
             receipt = {"state": "uncertain", "stage": "relay"}
         pending.record_receipt(job["id"], receipt)
-        return pending.receipt_status(job["id"])
+        result = pending.receipt_status(job["id"])
+        if "chat_state" in receipt:
+            result["chat_state"] = receipt["chat_state"]
+        if result["state"] in {"accepted", "queued"} and "progress" in receipt:
+            result["state"] = receipt["progress"]
+        return result
     if request["mode"] != "send":
         raise ValueError("message operation is not supported")
     from message_delivery import business_payload

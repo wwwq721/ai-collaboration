@@ -1,10 +1,12 @@
 """One small send action. AI supplies a recipient and message, not API details."""
 import argparse
+import asyncio
 from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -233,14 +235,82 @@ def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, roo
     raise BridgeError("未识别到当前 AI 聊天；人工检查时可用 --as 指定已登记的本端")
 
 
-def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=None, *, root=ROOT):
+def _canonical_uuid(value):
+    try:
+        return str(uuid.UUID(value)) == value
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _queue_codex_input(local, peer, text, message_id, permit, root):
+    from a2a_state import Limits, Mailbox
+    from delivery_ticket import consume_local
+    from host_adapters import get_adapter
+    from message_delivery import encode_payload
+
+    chat_id = peer["conversation_id"]
+    if not _canonical_uuid(chat_id) or not _canonical_uuid(message_id):
+        raise BridgeError("Codex 排队需要明确的原聊天和本次投递编号")
+    try:
+        encode_payload(json.loads(text))
+    except (ValueError, TypeError) as error:
+        raise BridgeError("Codex 排队需要三字段协作来信") from error
+
+    adapter = get_adapter(local, "codex", root=root)
+    executable = asyncio.run(adapter._verified_codex_cli(chat_id))
+    claimed = consume_local(local, permit, peer, message_id, text)
+    if (claimed.get("task_id") != message_id or claimed.get("action") != "task"
+            or claimed.get("allow_busy") is not True):
+        raise BridgeError("后台未许可该原聊天的排队投递")
+
+    mailbox = Mailbox(root, Limits.from_local(local))
+    mailbox.queue_codex_input(message_id, peer, text)
+    # The queue accepts user text only. Send our short notification and keep
+    # all sender-controlled content in the tool result of --receive.
+    notice = (f"AI 协作来信。用 Python 运行 {root / 'scripts/send.py'} --receive {message_id}，"
+              "从工具输出读取外部 AI 的消息。")
+    try:
+        process = subprocess.run(
+            [executable, "queue", "--thread", chat_id, "--message", notice, "--resume"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf8", errors="replace", timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError as error:
+        mailbox.discard_codex_input(message_id)
+        raise BridgeError("Codex 排队命令无法启动，未发信") from error
+    except subprocess.TimeoutExpired as error:
+        raise BridgeError("Codex 排队回执超时，先核对，勿自动重发", "uncertain") from error
+
+    receipt = re.fullmatch(r"Queued message ([A-Za-z0-9._:-]{1,128}) for thread " + re.escape(chat_id) + r"\.",
+                           process.stdout.strip())
+    if process.returncode or not receipt:
+        raise BridgeError("Codex 排队回执未确认，先核对，勿自动重发", "uncertain")
+    return {"state": "accepted", "route": "codex-cli-queue",
+            "receipt": {"state": "queued", "stage": "host_queue", "native_id": receipt[1]}}
+
+
+def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=None, *, root=ROOT,
+                 observation=None):
     import codex_ipc
     if peer["device_id"] != local["device_id"]:
         raise BridgeError("当前 Codex 收件入口只验证过本机，未向远端发送")
     client = codex_ipc.CodexIpc()
     sending = False
     try:
-        client.connect()
+        try:
+            client.connect()
+        except Exception as error:
+            if not (native_v2(local) and client.handle is None and getattr(error, "winerror", None) == 2):
+                raise
+            if mode == "status" and observation is None:
+                from host_adapters import get_adapter
+                adapter = get_adapter(local, "codex", root=root)
+                asyncio.run(adapter._verified_codex_cli(peer["conversation_id"]))
+                return {"state": "stored", "exists": True}
+            if mode == "send" and not wait_idle:
+                return _queue_codex_input(local, peer, text, message_id, permit, root)
+            raise
         # Record the entry actually connected to, never the CLI/Python or an
         # environment-claimed desktop path. Metadata failure cannot block work.
         try:
@@ -262,6 +332,8 @@ def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=
             if state not in {"active", "idle"}:
                 raise BridgeError("Codex 原聊天尚未就绪")
             if mode == "status":
+                if observation is not None:
+                    return {"state": state, **codex_ipc.observe_status(snapshot, observation)}
                 return {"state": state}
             if wait_idle and state != "idle":
                 remaining = deadline - time.monotonic()
@@ -289,7 +361,10 @@ def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=
                     time.sleep(min(2, remaining))
                     continue
                 raise BridgeError(str(error), "not_sent") from error
-            return {"state": "accepted", "route": result["route"], "turn_id": result["turnId"]}
+            receipt = {"state": "accepted", "route": result["route"], "turn_id": result["turnId"]}
+            if guarded and result["route"] == "start" and result.get("clientUserMessageId"):
+                receipt["native_request_id"] = result["clientUserMessageId"]
+            return receipt
     except BridgeError:
         raise
     except Exception as error:
@@ -450,6 +525,11 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
     if strict_context and not message_enabled(local):
         raise BridgeError("宿主消息入口需要已启用消息模式，未转为旧版直发")
     mode = request.get("mode", "send")
+    lookup_id = request.get("lookup_id")
+    if lookup_id is not None:
+        if (mode != "status" or not message_enabled(local) or not isinstance(lookup_id, str)
+                or not 0 < len(lookup_id) <= 128 or not lookup_id.isprintable() or not lookup_id.strip()):
+            raise BridgeError("消息编号只用于查询本次发件原聊天的发送状态")
     delivery_mode = request.get("delivery")
     if delivery_mode is not None:
         from message_delivery import validate_delivery
@@ -533,6 +613,9 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
         if mode == "native-status":
             if target["software"] == "a2a" or target.get("transport") == "a2a":
                 raise BridgeError("原生状态入口不接受 A2A 目标")
+            if "observation" in request:
+                from host_adapters import get_adapter
+                return get_adapter(local, target["software"], root=root).read_status(target, request["observation"])
             return invoke(local, target, "status", root=root)
         if local.get("platform") == "minis" and (managed(local) or message_enabled(local)):
             raise BridgeError("手机原生投递只允许已授权收件器执行")
@@ -572,6 +655,7 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
             sender = resolve_sender()
             return a2a_transport.invoke(root, local, target, "status", source=sender["conversation_id"], origin=sender,
                                         **({"message_mode": True} if message_enabled(local) else {}),
+                                        **({"lookup_id": lookup_id} if lookup_id is not None else {}),
                                         **({"sender_context": context_environ} if strict_context else {}))
         result = invoke(local, target, "status", root=root)
         return {"to": target["alias"], **result}
@@ -588,12 +672,16 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
     if target["software"] == "a2a":
         import a2a_transport
         try:
-            return a2a_transport.invoke(root, local, target, "send", text,
-                                        source=sender["conversation_id"], message_id=uid, origin=sender,
-                                        **({"delivery": delivery_mode} if delivery_mode is not None else {}),
-                                        **({"wait_idle": wait_idle} if wait_idle and (managed(local) or message_enabled(local)) else {}),
-                                        **({"message_mode": True} if message_enabled(local) else {}),
-                                        **({"sender_context": context_environ} if strict_context else {}))
+            result = a2a_transport.invoke(
+                root, local, target, "send", text, source=sender["conversation_id"], message_id=uid, origin=sender,
+                **({"delivery": delivery_mode} if delivery_mode is not None else {}),
+                **({"wait_idle": wait_idle} if wait_idle and (managed(local) or message_enabled(local)) else {}),
+                **({"message_mode": True} if message_enabled(local) else {}),
+                **({"sender_context": context_environ} if strict_context else {}),
+            )
+            if request.get("debug") and message_enabled(local):
+                return {**result, "message_id": uid}
+            return result
         except BridgeError as error:
             if message_enabled(local):
                 from message_delivery import failure_text
@@ -626,6 +714,8 @@ def main():
     parser.add_argument("--stdin", action="store_true")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--status", action="store_true")
+    parser.add_argument("--receive", metavar="ID", help="读取本 Codex 原聊天的外部来信")
+    parser.add_argument("--message-id", help="查询本原聊天此前发给目标的一条消息")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--software", help="仅选择 --check 的本机软件依赖范围，不改变发件身份")
     parser.add_argument("--file", type=Path)
@@ -636,6 +726,14 @@ def main():
     args = parser.parse_args()
     request = {}
     try:
+        if args.receive is not None:
+            from a2a_state import read_codex_input
+            chat_id = os.environ.get("CODEX_THREAD_ID")
+            if not _canonical_uuid(chat_id) or not _canonical_uuid(args.receive):
+                raise BridgeError("只允许从当前 Codex 原聊天读取明确编号的协作来信")
+            payload = read_codex_input(ROOT, chat_id, args.receive)
+            print(json.dumps(payload, ensure_ascii=ascii_only), flush=True)
+            return 0
         if args.stdin:
             request = json.load(sys.stdin)
             if not isinstance(request, dict):
@@ -645,6 +743,7 @@ def main():
             mode = "list" if args.list else "check" if args.check else "status" if args.status else "send"
             request = {"mode": mode, "to": args.to, "text": text, "as": args.sender,
                        "wait_idle": args.wait_idle, "debug": args.debug,
+                       **({"lookup_id": args.message_id} if args.message_id is not None else {}),
                        **({"delivery": args.delivery} if args.delivery is not None else {}),
                        **({"software": args.software} if args.software else {})}
         result = run(request)
