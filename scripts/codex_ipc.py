@@ -7,10 +7,16 @@ Concurrent starts are not atomic: an ambiguous response fails without retry.
 Private desktop IPC is version dependent: unsupported states fail closed.
 """
 import argparse
+from contextlib import contextmanager
 import copy
 import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
 import struct
+import subprocess
 import sys
+from threading import Thread
 import time
 import uuid
 
@@ -36,6 +42,159 @@ class NotSentError(RuntimeError):
     def __init__(self, message, *, retryable=False):
         super().__init__(message)
         self.retryable = retryable
+
+
+class CodexAppTools:
+    """Use the desktop connection the actual local Codex caller was given."""
+
+    def __init__(self, process, caller):
+        self.process = process
+        self.caller = caller
+        self.responses = Queue()
+        self.request_id = 0
+        Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            for line in self.process.stdout:
+                try:
+                    response = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(response, dict) and "id" in response:
+                    self.responses.put(response)
+        finally:
+            self.responses.put(None)
+
+    def _write(self, method, params=None, request_id=None):
+        request = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            request["params"] = params
+        if request_id is not None:
+            request["id"] = request_id
+        self.process.stdin.write(json.dumps(request) + "\n")
+        self.process.stdin.flush()
+
+    def _call(self, method, params, timeout):
+        self.request_id += 1
+        self._write(method, params, self.request_id)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                response = self.responses.get(timeout=max(0, deadline - time.monotonic()))
+            except Empty as error:
+                raise RuntimeError("Codex 桌面工具响应超时") from error
+            if response is None:
+                break
+            if response.get("id") != self.request_id:
+                continue
+            result = response.get("result")
+            if isinstance(result, dict) and not result.get("isError"):
+                return result
+            break
+        raise RuntimeError("Codex 桌面工具未确认请求")
+
+    def initialize(self):
+        self._call("initialize", {
+            "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": {"name": "ai-collaboration", "version": "1"},
+        }, timeout=4)
+        self._write("notifications/initialized")
+
+    def _tool(self, name, arguments):
+        result = self._call("tools/call", {
+            "name": name, "arguments": arguments,
+            "_meta": {"openai/threadId": self.caller},
+        }, timeout=5)
+        if isinstance(result.get("structuredContent"), dict):
+            return result["structuredContent"]
+        items = result.get("content")
+        if not isinstance(items, list):
+            raise RuntimeError("Codex 桌面工具回执无效")
+        for item in items:
+            if isinstance(item, dict) and item.get("type") == "text":
+                try:
+                    data = json.loads(item.get("text", ""))
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(data, dict):
+                    return data
+        raise RuntimeError("Codex 桌面工具回执无效")
+
+    def chat_state(self, thread_id):
+        result = self._tool("read_thread", {
+            "threadId": thread_id, "hostId": "local", "includeTurns": False,
+        })
+        thread = result.get("thread")
+        if not isinstance(thread, dict) or thread.get("id") != thread_id or thread.get("hostId") != "local":
+            return None
+        state = thread.get("status")
+        return state.get("type") if isinstance(state, dict) else None
+
+    def deliver(self, thread_id, payload):
+        result = self._tool("send_message_to_thread", {
+            "threadId": thread_id, "hostId": "local", "prompt": payload,
+        })
+        if result.get("threadId") != thread_id:
+            raise RuntimeError("Codex 桌面工具回执未匹配原聊天")
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                self.process.kill()
+                self.process.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+@contextmanager
+def open_app_tools():
+    caller = os.environ.get("CODEX_THREAD_ID", "")
+    try:
+        real_caller = str(uuid.UUID(caller)) == caller
+    except ValueError:
+        real_caller = False
+    if os.name != "nt" or not real_caller or not os.environ.get("CODEX_APP_TOOLS_PIPE_PATH"):
+        yield None
+        return
+    try:
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        packages = home / "plugins/cache/openai-bundled/codex-app-tools"
+        versions = [
+            p for p in packages.iterdir()
+            if p.is_dir() and all(part.isascii() and part.isdecimal() for part in p.name.split("."))
+        ]
+        plugin = max(versions, key=lambda p: tuple(map(int, p.name.split("."))))
+        launcher = Path("scripts/launch_codex_app_tools_mcp.cmd")
+        if not (plugin / launcher).is_file() or not (plugin / "server.mjs").is_file():
+            raise OSError("Codex 内置工具未就绪")
+        environment = dict(os.environ, CODEX_APP_TOOLS_DEFERRED="1")
+        cmd = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/cmd.exe"
+        process = subprocess.Popen(
+            [str(cmd), "/d", "/s", "/c", "call", str(launcher), "server.mjs"],
+            cwd=plugin, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, RuntimeError, ValueError):
+        yield None
+        return
+    client = CodexAppTools(process, caller)
+    try:
+        try:
+            client.initialize()
+        except (OSError, RuntimeError):
+            yield None
+        else:
+            yield client
+    finally:
+        client.close()
 
 
 def encode(obj):

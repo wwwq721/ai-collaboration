@@ -290,6 +290,43 @@ def _queue_codex_input(local, peer, text, message_id, permit, root):
             "receipt": {"state": "queued", "stage": "host_queue", "native_id": receipt[1]}}
 
 
+def _codex_app_tools(local, peer, mode, text, message_id, permit):
+    from codex_ipc import open_app_tools
+    from delivery_ticket import consume_local
+    from message_delivery import encode_payload
+
+    chat_id = peer["conversation_id"]
+    if not _canonical_uuid(chat_id):
+        return None
+    with open_app_tools() as client:
+        if client is None:
+            return None
+        try:
+            state = client.chat_state(chat_id)
+        except (OSError, RuntimeError):
+            return None
+        if state not in {"active", "idle"}:
+            return None
+        if mode == "status":
+            return {"state": state, "chat_state": "running" if state == "active" else "idle"}
+        if not _canonical_uuid(message_id):
+            raise BridgeError("Codex 直达需要明确的本次投递编号")
+        try:
+            payload = encode_payload(json.loads(text))
+        except (ValueError, TypeError) as error:
+            raise BridgeError("Codex 直达需要三字段协作来信") from error
+        claimed = consume_local(local, permit, peer, message_id, text)
+        if (claimed.get("task_id") != message_id or claimed.get("action") != "task"
+                or claimed.get("allow_busy") is not True):
+            raise BridgeError("后台未许可该原聊天的直达投递")
+        try:
+            client.deliver(chat_id, payload)
+        except (OSError, RuntimeError) as error:
+            raise BridgeError("Codex 直达回执未确认，请先核对", "uncertain") from error
+        return {"state": "accepted", "route": "codex-app-tools",
+                "receipt": {"state": "accepted", "stage": "native_host"}}
+
+
 def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=None, *, root=ROOT,
                  observation=None):
     import codex_ipc
@@ -303,6 +340,10 @@ def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=
         except Exception as error:
             if not (native_v2(local) and client.handle is None and getattr(error, "winerror", None) == 2):
                 raise
+            if mode == "status" or mode == "send" and not wait_idle:
+                result = _codex_app_tools(local, peer, mode, text, message_id, permit)
+                if result is not None:
+                    return result
             if mode == "status" and observation is None:
                 from host_adapters import get_adapter
                 adapter = get_adapter(local, "codex", root=root)
