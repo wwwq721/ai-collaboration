@@ -672,6 +672,32 @@ class WorkBuddyDirectoryTests(unittest.TestCase):
                 {"device_id": "fictional-pc", "software": "workbuddy", "conversation_id": "chat", "title": "Algebra"}],
                 "complete": True})
 
+    def test_expired_login_reports_status_instead_of_failing_on_body(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdk = root / "resources/app.asar.unpacked/resources/extensions/edge-sync/server/index.cjs"
+            library = root / "resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library"
+            sdk.parent.mkdir(parents=True)
+            sdk.write_text("fictional sdk", encoding="utf8")
+            (library / "workbuddy_ipc").mkdir(parents=True)
+            (library / "workbuddy_ipc/__init__.py").write_text("", encoding="utf8")
+            config = root / "fictional-config"
+            config.mkdir()
+            (config / "device-id").write_text("fictional-device", encoding="utf8")
+            local = {"device_id": "fictional-pc", "a2a": {"native_chat_protocol": 2},
+                     "workbuddy_install": str(root), "workbuddy_config": str(config), "node": "fictional-node"}
+            ipc = mock.MagicMock()
+            pipe = ipc.connect.return_value.__enter__.return_value.get_pipe.return_value
+            for status, body, expected in ((401, "", "HTTP 401"),
+                                           (200, base64.b64encode(b"<html>proxy</html>").decode(), "无法解析")):
+                with self.subTest(status=status):
+                    pipe.invoke.return_value = {"status": status, "body_b64": body}
+                    with mock.patch.object(workbuddy.importlib, "import_module", return_value=ipc), \
+                         mock.patch.dict(workbuddy.os.environ, {}), mock.patch.object(workbuddy.sys, "path", list(sys.path)):
+                        with self.assertRaises(workbuddy.BridgeError) as caught:
+                            workbuddy.invoke(local, {}, "find_chats", query="")
+                    self.assertIn(expected, str(caught.exception))
+
     @unittest.skipUnless(shutil.which("node"), "Node not available")
     def test_native_catalog_pages_without_history_and_reports_partial(self):
         with tempfile.TemporaryDirectory() as directory:

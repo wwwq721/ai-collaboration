@@ -58,8 +58,16 @@ def _host_routes(ipc, host_device):
             if body is not None:
                 request["body_b64"] = base64.b64encode(json.dumps(body).encode()).decode()
             response = pipe.invoke("http.fetch", request, timeout=30)
-            result = json.loads(base64.b64decode(response["body_b64"]))
-            if response["status"] != 200 or result.get("code") != 0:
+            status = response.get("status")
+            if status != 200:
+                # An expired or absent app login answers with an HTTP status, so
+                # report the code instead of failing on an empty body.
+                raise BridgeError("WorkBuddy 授权接口不可用（HTTP %s），请检查软件登录状态" % status)
+            try:
+                result = json.loads(base64.b64decode(response.get("body_b64") or ""))
+            except ValueError:
+                raise BridgeError("WorkBuddy 授权接口返回无法解析的内容") from None
+            if not isinstance(result, dict) or result.get("code") != 0:
                 raise BridgeError("WorkBuddy 授权接口拒绝请求，请检查软件登录状态")
             return result["data"]
 
