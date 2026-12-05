@@ -39,18 +39,22 @@ ROOT_PUBLIC = frozenset({"SKILL.md", "send.ps1", "send.sh", "a2a.ps1", "setup.ps
 SCRIPT_NAMES = frozenset({
     "a2a_client.py", "a2a_launch.py", "a2a_runtime.py", "a2a_server.py", "a2a_state.py",
     "a2a_transport.py", "access_policy.py", "codex_ipc.py", "collaboration_client.py", "device_pairing.py",
-    "chat_address.py", "host_registry.py",
+    "chat_address.py", "host_registry.py", "dsh.py", "dsh_transport.py",
     "delivery_ticket.py", "device_queue.py", "device_receiver.py", "host_adapters.py", "managed_egress.py", "minis.py", "message_delivery.py",
     "network_transport.py", "receiver_manager.py", "receiver.sh", "result_watcher.py", "send.py",
     "setup_mobile.py", "workbuddy.py", "workbuddy_sync.cjs", "manage_upgrade.py", "managed_setup.py", "managed_bridge.py"})
 PUBLIC = ROOT_PUBLIC | frozenset("scripts/" + name for name in SCRIPT_NAMES)
+BRIDGE_FILES = frozenset({
+    "dsh-bridge/package.json", "dsh-bridge/cordis.patch.yml", "dsh-bridge/index.js",
+    "dsh-bridge/locale/en.json", "dsh-bridge/locale/zh.json", "dsh-bridge/icon.svg",
+    "dsh-bridge/docs/DETAIL.md"})
 TEST_NAMES = frozenset({
     "test_a2a.py", "test_message_receipts.py", "test_message_client.py", "test_conversation_messages.py", "test_message_protocol.py", "test_message_setup.py", "test_access_policy.py", "test_background_delivery.py",
     "test_codex_ipc.py", "test_console.py", "test_device_permissions.py", "test_device_queue.py",
     "test_device_receiver.py", "test_host_adapters.py", "test_manage_upgrade.py", "test_managed_bridge.py",
     "test_managed_client.py", "test_managed_egress.py", "test_managed_setup.py", "test_manager.py", "test_minis.py",
     "test_mobile_routing.py", "test_network_transport.py", "test_receiver_manager.py", "test_result_watcher.py",
-    "test_send.py", "test_send_context.py",
+    "test_send.py", "test_send_context.py", "test_dsh.py", "test_dsh_transport.py",
     "test_chat_address.py", "test_host_registry.py", "test_native_gateway.py", "test_native_client.py",
     "test_native_queue.py", "test_native_create_host.py", "test_native_create_gateway.py", "test_native_setup.py",
     "test_setup_mobile.py", "test_workbuddy_managed.py"})
@@ -83,7 +87,7 @@ def digest(data):
 def allowed(target):
     if target not in ("desktop", "mobile"):
         raise UpgradeError("unknown target")
-    return PUBLIC | TESTS | {MCP_FALLBACK} if target == "desktop" else PUBLIC
+    return PUBLIC | TESTS | {MCP_FALLBACK} | BRIDGE_FILES if target == "desktop" else PUBLIC
 
 
 def check_hash(value):

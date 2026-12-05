@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AI collaboration bridge",
+    "description": "A loopback-only, token-protected ingress that lets the ai-collaboration package deliver messages into DSH original chats.",
+    "detail": "docs/DETAIL.md"
+  }
+}

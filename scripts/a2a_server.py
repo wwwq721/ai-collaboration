@@ -718,7 +718,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         external = peer.get("transport") == "a2a" or peer["software"] == "a2a"
         if external and (not (managed or messages) or not external_a2a_ready(local, peer)):
             continue
-        if not peer.get("enabled", True) or (not external and peer["software"] not in {"codex", "workbuddy", "minis"}):
+        if not peer.get("enabled", True) or (not external and peer["software"] not in {"codex", "workbuddy", "minis", "dsh"}):
             continue
         remote = peer["device_id"] != local["device_id"]
         if remote and not external and peer["device_id"] not in config["device_tokens"]:

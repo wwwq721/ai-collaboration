@@ -411,7 +411,7 @@ class Receiver:
                    if isinstance(peer, dict) and isinstance(alias, str)
                    and isinstance(peer.get("alias"), str)
                    and peer["alias"].casefold() == alias.casefold()
-                   and peer.get("software") in {"codex", "workbuddy", "minis"}
+                   and peer.get("software") in {"codex", "workbuddy", "minis", "dsh"}
                    and peer.get("device_id") == self.local["device_id"]
                    and peer.get("conversation_id") == conversation
                    and peer.get("enabled", True) is True]

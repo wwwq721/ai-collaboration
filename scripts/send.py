@@ -16,12 +16,14 @@ import uuid
 from workbuddy import BridgeError
 from chat_address import enabled as native_v2, from_address, peer_from_ref, ref_dict, to_address
 from host_registry import NATIVE_SOFTWARE, current_sources, identity_keys
+import host_adapters  # noqa: F401 - importing the adapter module registers dsh
 from message_delivery import MAX_BODY_BYTES, failure_text, message_summary
 
 ROOT = Path(__file__).resolve().parent.parent
-SUPPORTED = {"codex", "workbuddy", "minis", "a2a"}
+SUPPORTED = {"codex", "workbuddy", "minis", "dsh", "a2a"}
 _NO_SENDER_CONTEXT = object()
-_SENDER_IDENTITY_KEYS = frozenset({"CODEBUDDY_SESSION_ID", "CODEX_THREAD_ID", "MINIS_CHAT_SESSION_ID"})
+_SENDER_IDENTITY_KEYS = frozenset({"CODEBUDDY_SESSION_ID", "CODEX_THREAD_ID", "MINIS_CHAT_SESSION_ID",
+                                   "DSH_SESSION_ID"})
 
 
 class SendInputError(BridgeError):
@@ -213,7 +215,7 @@ def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, roo
         if managed(local) or message_enabled(local) or strict:
             raise BridgeError("管理模式禁止用 --as 改变发件原聊天身份")
         peer = peer_at(peers, explicit)
-        if peer["software"] not in {"codex", "workbuddy", "minis"}:
+        if peer["software"] not in {"codex", "workbuddy", "minis", "dsh"}:
             raise BridgeError("发件身份须是已登记的本端原聊天")
         if peer["device_id"] != local["device_id"]:
             raise BridgeError("发件身份属于另一台设备")
@@ -237,6 +239,7 @@ def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, roo
         ("minis", minis_id),
         ("workbuddy", environ.get("CODEBUDDY_SESSION_ID")),
         ("codex", environ.get("CODEX_THREAD_ID")),
+        ("dsh", environ.get("DSH_SESSION_ID")),
     )
     from delivery_ticket import managed
     if (managed(local) or message_enabled(local) or strict) and len({(software, chat) for software, chat in contexts if chat}) > 1:

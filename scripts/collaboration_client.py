@@ -53,7 +53,7 @@ def source_token(local, peers, origin):
     if not token and uses_upstream(local) and not config.get("chat_tokens"):
         from host_adapters import _peer_values
         sources = [p for p in _peer_values(peers) if p.get("device_id") == local.get("device_id")
-                   and p.get("enabled", True) is True and p.get("software") in {"minis", "codex", "workbuddy"}]
+                   and p.get("enabled", True) is True and p.get("software") in {"minis", "codex", "workbuddy", "dsh"}]
         if len(sources) == 1 and _same_chat(sources[0], origin):
             token = config.get("token")
     if not isinstance(token, str) or not token:

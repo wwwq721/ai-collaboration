@@ -17,8 +17,13 @@ import tempfile
 import time
 
 import chat_address
-from host_registry import BUILTIN_SOFTWARE, NATIVE_SOFTWARE, adapter_factory, current_sources
+import dsh
+from host_registry import BUILTIN_SOFTWARE, NATIVE_SOFTWARE, adapter_factory, current_sources, register_adapter
 from workbuddy import BridgeError
+
+
+# Trusted package code, not request data: one registration for the DSH adapter.
+register_adapter("dsh", dsh.DSHAdapter, ("DSH_SESSION_ID",))
 
 
 ROOT = Path(__file__).resolve().parent.parent

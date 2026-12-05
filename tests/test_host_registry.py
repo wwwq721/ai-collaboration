@@ -54,12 +54,13 @@ class HostRegistryTests(unittest.TestCase):
     def test_builtin_sources_and_factories_keep_their_existing_names(self):
         expected = {"codex": "CODEX_THREAD_ID", "workbuddy": "CODEBUDDY_SESSION_ID", "minis": "MINIS_CHAT_SESSION_ID"}
         self.assertEqual(registry.BUILTIN_SOFTWARE, frozenset(expected))
+        self.assertIn("dsh", registry.NATIVE_SOFTWARE)
         for software, key in expected.items():
             self.assertIsNone(registry.adapter_factory(software))
             self.assertIn(software, registry.NATIVE_SOFTWARE)
             self.assertEqual(registry.current_sources({key: "fictional-chat"}), [(software, "fictional-chat")])
             registry.register_adapter(software, None, [key])
-        self.assertEqual(registry.identity_keys(), frozenset(expected.values()))
+        self.assertEqual(registry.identity_keys(), frozenset(expected.values()) | {"DSH_SESSION_ID"})
 
     def test_new_adapter_updates_the_shared_set_keys_and_factory_together(self):
         shared = registry.NATIVE_SOFTWARE

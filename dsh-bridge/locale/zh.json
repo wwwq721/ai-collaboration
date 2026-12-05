@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "AI 协作桥",
+    "description": "把 DSH 原聊天接入 AI 协作包的本地收信入口；只在本机回环地址提供带令牌的会话目录与投递。",
+    "detail": "docs/DETAIL.md"
+  }
+}

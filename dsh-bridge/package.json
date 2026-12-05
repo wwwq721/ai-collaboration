@@ -1,0 +1,28 @@
+{
+  "name": "ai-collaboration-dsh-bridge",
+  "version": "2026.12.6-dsh-bridge",
+  "private": true,
+  "description": "Local bridge that lets the ai-collaboration package deliver messages into DSH original chats.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/en.json",
+    "locale/zh.json",
+    "docs/DETAIL.md",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.1"
+  }
+}
