@@ -118,8 +118,10 @@ def _run_native(local, request):
     except subprocess.TimeoutExpired as error:
         raise BridgeError("原生接口超时，先核对原聊天，未自动重发", "uncertain") from error
     result = parse_native_output(process.stdout)
-    if process.returncode:
-        raise BridgeError("原生接口异常退出，请先核对原聊天", "uncertain")
+    # The唯一回执 is printed only after the native operation settles. Node can still
+    # abort inside its own exit while closing WorkBuddy SDK handles on Windows, so a
+    # late abnormal code must not turn a published outcome into an unknown one. A
+    # process that died before publishing anything fails in parse_native_output.
     return result
 
 
@@ -165,6 +167,24 @@ def _route_operation(local, request, routes):
     return _run_native(local, {**request, **route})
 
 
+def install_root(local):
+    """Accept both flat and versioned WorkBuddy installs; never guess a version."""
+    configured = Path(local.get("workbuddy_install") or ".")
+    if (configured / "resources").is_dir():
+        return configured
+    try:
+        candidates = [item for item in (configured / "versions").iterdir()
+                      if (item / "resources").is_dir()]
+    except OSError:
+        return configured
+    if not candidates:
+        return configured
+
+    def order(path):
+        return tuple(int(part) if part.isdigit() else -1 for part in path.name.split("."))
+    return max(candidates, key=order)
+
+
 def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None, query="", *, observe=False):
     from delivery_ticket import managed_pc
     if mode not in {"send", "status", "find_chats", "create_chat"}:
@@ -194,7 +214,7 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
         or chat_address.enabled(local))
     if guarded and (not isinstance(permit, dict) or not isinstance(permit.get("ticket"), str)):
         raise BridgeError("原生投递需要后台签发的一次性许可")
-    install = Path(local["workbuddy_install"])
+    install = install_root(local)
     sdk_file = install / "resources/app.asar.unpacked/resources/extensions/edge-sync/server/index.cjs"
     library = install / "resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library"
     if not sdk_file.is_file() or not (library / "workbuddy_ipc/__init__.py").is_file():

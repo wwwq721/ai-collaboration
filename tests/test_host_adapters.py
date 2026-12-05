@@ -698,6 +698,31 @@ class WorkBuddyDirectoryTests(unittest.TestCase):
                             workbuddy.invoke(local, {}, "find_chats", query="")
                     self.assertIn(expected, str(caught.exception))
 
+    def test_versioned_install_is_resolved_to_the_newest_complete_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, complete in (("5.9.0", True), ("5.12.3", True), ("5.13.0", False)):
+                (root / "versions" / name / ("resources" if complete else "stale")).mkdir(parents=True)
+            self.assertEqual(workbuddy.install_root({"workbuddy_install": str(root)}),
+                             root / "versions" / "5.12.3")
+            flat = root / "flat"
+            (flat / "resources").mkdir(parents=True)
+            self.assertEqual(workbuddy.install_root({"workbuddy_install": str(flat)}), flat)
+            missing = root / "missing"
+            self.assertEqual(workbuddy.install_root({"workbuddy_install": str(missing)}), missing)
+
+    def test_late_abnormal_exit_keeps_published_native_result(self):
+        local = {"node": "fictional-node"}
+        published = SimpleNamespace(returncode=1,
+                                    stdout='{"event":"result","result":{"chats":[],"complete":true}}')
+        with mock.patch.object(workbuddy.subprocess, "run", return_value=published):
+            self.assertEqual(workbuddy._run_native(local, {"waitIdle": 0}), {"chats": [], "complete": True})
+        with mock.patch.object(workbuddy.subprocess, "run",
+                               return_value=SimpleNamespace(returncode=1, stdout="")):
+            with self.assertRaises(workbuddy.BridgeError) as caught:
+                workbuddy._run_native(local, {"waitIdle": 0})
+        self.assertEqual(caught.exception.state, "uncertain")
+
     @unittest.skipUnless(shutil.which("node"), "Node not available")
     def test_native_catalog_pages_without_history_and_reports_partial(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -14,6 +14,7 @@ import time
 import uuid
 
 from workbuddy import BridgeError
+import workbuddy
 from chat_address import enabled as native_v2, from_address, peer_from_ref, ref_dict, to_address
 from host_registry import NATIVE_SOFTWARE, current_sources, identity_keys
 import host_adapters  # noqa: F401 - importing the adapter module registers dsh
@@ -466,7 +467,7 @@ def check(local, software=None, *, root=ROOT, environ=None):
     elif software == "workbuddy":
         items["node"] = _configured_path(local.get("node"))
         items["workbuddy_install"] = _configured_path(local.get("workbuddy_install"), directory=True)
-        install = Path(local.get("workbuddy_install") or ".")
+        install = workbuddy.install_root(local)
         resources = install / "resources/app.asar.unpacked/resources"
         items["workbuddy_sdk"] = items["workbuddy_install"] and (resources / "extensions/edge-sync/server/index.cjs").is_file()
         items["workbuddy_ipc"] = items["workbuddy_install"] and (resources / "plugins/workbuddy-builtin/skills/library/workbuddy_ipc/__init__.py").is_file()
