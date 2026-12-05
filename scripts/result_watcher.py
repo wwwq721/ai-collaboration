@@ -191,6 +191,7 @@ class PendingResults:
     def latest_message(self, origin, peer, message_id=None):
         self.cleanup()
         origin_json = json.dumps(_chat_ref(origin), ensure_ascii=True, sort_keys=True)
+        selected = _message_target(peer) if peer is not None else None
         with self.connect() as db:
             if message_id is None:
                 rows = db.execute("SELECT * FROM pending_results WHERE mode='message' AND origin=? "
@@ -200,7 +201,9 @@ class PendingResults:
                                   (origin_json, message_id))
             for row in rows:
                 decoded = self._decode(row)
-                if _message_target(decoded["peer"]) == _message_target(peer):
+                requested = _message_target(decoded["peer"])
+                created_id = (decoded["receipt"] or {}).get("created_conversation_id")
+                if selected is None or requested == selected or (created_id and [*requested[:2], created_id] == selected):
                     return decoded
         return None
 
@@ -226,16 +229,29 @@ class PendingResults:
         return safe
 
     def receipt_status(self, job_id):
+        from chat_address import to_address
         from message_delivery import failure_text
         job = self.get(job_id)
         if not job or job["mode"] != "message":
             raise BridgeError("发送记录不存在")
         receipt = job["receipt"] or {"state": "waiting", "stage": "relay"}
-        result = {"state": receipt["state"], "to": job["peer"]["alias"], "stage": receipt["stage"]}
+        created_id = receipt.get("created_conversation_id")
+        peer = job["peer"]
+        requested = _message_target(peer)
+        creates_codex = peer.get("create_chat") is True and requested[1] == "codex"
+        target = peer["alias"]
+        if created_id:
+            target = to_address([*requested[:2], created_id])
+        if creates_codex and not created_id:
+            if receipt["state"] in {"uncertain", "not_sent"}:
+                return {"state": receipt["state"], "message_id": job["id"],
+                        "error": failure_text("Codex 新聊天", job["summary"] or "", receipt["state"])}
+            return {"state": "waiting", "message_id": job["id"]}
         if receipt["state"] in {"uncertain", "not_sent"}:
             return {"state": receipt["state"],
+                    **({"to": target} if created_id else {}),
                     "error": failure_text(job["peer"]["alias"], job["summary"] or "", receipt["state"])}
-        return result
+        return {"state": receipt["state"], "to": target, "stage": receipt["stage"]}
 
     def bind(self, job_id, task_id, context_id=""):
         if not isinstance(task_id, str) or not 0 < len(task_id) <= 512:

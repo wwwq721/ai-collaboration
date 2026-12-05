@@ -7,6 +7,7 @@ Concurrent starts are not atomic: an ambiguous response fails without retry.
 Private desktop IPC is version dependent: unsupported states fail closed.
 """
 import argparse
+import asyncio
 from contextlib import contextmanager
 import copy
 import json
@@ -42,6 +43,112 @@ class NotSentError(RuntimeError):
     def __init__(self, message, *, retryable=False):
         super().__init__(message)
         self.retryable = retryable
+
+
+class CodexAppServer:
+    """One local stdio client, owned by the collaboration background process."""
+
+    def __init__(self):
+        self.process = self.reader = None
+        self.pending = {}
+        self.sequence = 0
+        self.launch = asyncio.Lock()
+
+    async def ready(self, executable):
+        async with self.launch:
+            if self.connected:
+                return
+            await self.close()
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith("CODEX_APP_TOOLS_")
+                   and key not in {"CODEX_THREAD_ID", "CODEX_SESSION_ID",
+                                   "CODEBUDDY_SESSION_ID", "MINIS_CHAT_SESSION_ID"}}
+            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+            self.process = await asyncio.create_subprocess_exec(
+                executable, "app-server", "--listen", "stdio://",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, limit=16 * 1024 * 1024, env=env, **options,
+            )
+            self.reader = asyncio.create_task(self._read(self.process))
+            try:
+                await self.request("initialize", {
+                    "clientInfo": {"name": "ai-collaboration", "version": "2"},
+                    "capabilities": None,
+                })
+                await self._write({"method": "initialized", "params": {}})
+            except BaseException:
+                await self.close()
+                raise
+
+    @property
+    def connected(self):
+        return self.reader is not None and not self.reader.done() and self.process.returncode is None
+
+    async def _write(self, packet):
+        self.process.stdin.write((json.dumps(packet, ensure_ascii=False) + "\n").encode("utf8"))
+        await self.process.stdin.drain()
+
+    async def _read(self, process):
+        try:
+            while line := await process.stdout.readline():
+                packet = json.loads(line)
+                if not isinstance(packet, dict) or "id" not in packet:
+                    continue
+                ident = packet["id"]
+                if "method" in packet:
+                    # A background client never approves permissions or
+                    # answers questions on the user's behalf.
+                    await self._write({"id": ident, "error": {
+                        "code": -32601, "message": "Interactive client request unavailable",
+                    }})
+                elif future := self.pending.get(ident):
+                    if not future.done():
+                        future.set_result(packet)
+        except (OSError, ValueError, TypeError):
+            pass
+        finally:
+            for future in self.pending.values():
+                if not future.done():
+                    future.set_exception(RuntimeError("Codex App Server 连接已断开"))
+
+    async def request(self, method, params):
+        if not self.connected:
+            raise RuntimeError("Codex App Server 尚未连接")
+        self.sequence += 1
+        ident = self.sequence
+        future = asyncio.get_running_loop().create_future()
+        self.pending[ident] = future
+        try:
+            async with asyncio.timeout(24):
+                await self._write({"id": ident, "method": method, "params": params})
+                packet = await future
+            if "error" in packet or not isinstance(packet.get("result"), dict):
+                raise RuntimeError("Codex App Server 未确认 " + method)
+            return packet["result"]
+        finally:
+            self.pending.pop(ident, None)
+            if future.done() and not future.cancelled():
+                future.exception()
+            else:
+                future.cancel()
+
+    async def close(self):
+        process, reader = self.process, self.reader
+        if process is None:
+            return
+        process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), 4)
+        except TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+            self.process = self.reader = None
 
 
 class CodexAppTools:

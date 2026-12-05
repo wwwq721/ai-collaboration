@@ -483,7 +483,7 @@ class RegistryReceiverTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def exercise(self, awaitable=False, lose_ack=False):
+    def exercise(self, awaitable=False, lose_ack=False, body="test body"):
         import host_registry as registry
         from a2a_state import Limits, Mailbox
         from chat_address import to_address
@@ -499,9 +499,9 @@ class RegistryReceiverTests(unittest.TestCase):
         queue.next(target["device_id"], native_chat_protocol=2, message_capable=True)
         task_id = str(uuid.uuid4())
         row, _ = box.claim_message(task_id, to_address(target), target["conversation_id"], "test-owner", "test-message", "test-instance",
-                                   source, target, request_hash(target, "test body"))
+                                   source, target, request_hash(target, body))
         queue.enqueue(target["device_id"], to_address(target), target["conversation_id"], {
-            "message": "test body", "source": "codex", "source_conversation": to_address(source)},
+            "message": body, "source": "codex", "source_conversation": to_address(source)},
             task_id, row["address"], 60)
         delivery = queue.next(target["device_id"], native_chat_protocol=2, message_capable=True)
         fixture = self
@@ -522,6 +522,7 @@ class RegistryReceiverTests(unittest.TestCase):
             def deliver(self, chat_id, text, message_id, source="", wait_idle=300, permit=None):
                 fixture.assertEqual((chat_id, message_id), (target["conversation_id"], task_id))
                 fixture.assertEqual((source, wait_idle, permit), ("A2A", 0, None))
+                fixture.assertEqual(json.loads(text)["message"], body)
                 fixture.assertEqual(receiver._receipt(task_id)["state"], "dispatching")
                 fixture.assertIsNotNone(box.row(task_id)["issued_at"])
                 calls.append(message_id)
@@ -573,7 +574,7 @@ class RegistryReceiverTests(unittest.TestCase):
             self.assertIsNone(db.execute("SELECT text FROM device_deliveries WHERE delivery_id=?", (task_id,)).fetchone()[0])
 
     def test_five_interface_sync_adapter_has_no_invoke_and_gets_central_ack(self):
-        self.exercise()
+        self.exercise(body=("跨设备长正文\n" * 1100) + "末行")
 
     def test_five_interface_async_adapter_retries_only_lost_ack(self):
         self.exercise(awaitable=True, lose_ack=True)

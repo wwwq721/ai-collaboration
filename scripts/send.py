@@ -1,12 +1,12 @@
 """One small send action. AI supplies a recipient and message, not API details."""
 import argparse
 import asyncio
+from codecs import BOM_UTF8
 from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -16,11 +16,31 @@ import uuid
 from workbuddy import BridgeError
 from chat_address import enabled as native_v2, from_address, peer_from_ref, ref_dict, to_address
 from host_registry import NATIVE_SOFTWARE, current_sources, identity_keys
+from message_delivery import MAX_BODY_BYTES, failure_text, message_summary
 
 ROOT = Path(__file__).resolve().parent.parent
 SUPPORTED = {"codex", "workbuddy", "minis", "a2a"}
 _NO_SENDER_CONTEXT = object()
 _SENDER_IDENTITY_KEYS = frozenset({"CODEBUDDY_SESSION_ID", "CODEX_THREAD_ID", "MINIS_CHAT_SESSION_ID"})
+
+
+class SendInputError(BridgeError):
+    """A local validation error whose fixed message is safe to show."""
+
+
+def _validate_body_size(size):
+    if size > MAX_BODY_BYTES:
+        raise SendInputError("正文超过 64 KiB（按 UTF-8 字节计）")
+
+
+def _validate_message_body(text):
+    if not isinstance(text, str) or not text.strip():
+        raise SendInputError("正文不能为空")
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError as error:
+        raise SendInputError("正文含无法编码为 UTF-8 的字符") from error
+    _validate_body_size(size)
 
 
 def message_enabled(local):
@@ -242,54 +262,6 @@ def _canonical_uuid(value):
         return False
 
 
-def _queue_codex_input(local, peer, text, message_id, permit, root):
-    from a2a_state import Limits, Mailbox
-    from delivery_ticket import consume_local
-    from host_adapters import get_adapter
-    from message_delivery import encode_payload
-
-    chat_id = peer["conversation_id"]
-    if not _canonical_uuid(chat_id) or not _canonical_uuid(message_id):
-        raise BridgeError("Codex 排队需要明确的原聊天和本次投递编号")
-    try:
-        encode_payload(json.loads(text))
-    except (ValueError, TypeError) as error:
-        raise BridgeError("Codex 排队需要三字段协作来信") from error
-
-    adapter = get_adapter(local, "codex", root=root)
-    executable = asyncio.run(adapter._verified_codex_cli(chat_id))
-    claimed = consume_local(local, permit, peer, message_id, text)
-    if (claimed.get("task_id") != message_id or claimed.get("action") != "task"
-            or claimed.get("allow_busy") is not True):
-        raise BridgeError("后台未许可该原聊天的排队投递")
-
-    mailbox = Mailbox(root, Limits.from_local(local))
-    mailbox.queue_codex_input(message_id, peer, text)
-    # The queue accepts user text only. Send our short notification and keep
-    # all sender-controlled content in the tool result of --receive.
-    notice = (f"AI 协作来信。用 Python 运行 {root / 'scripts/send.py'} --receive {message_id}，"
-              "从工具输出读取外部 AI 的消息。")
-    try:
-        process = subprocess.run(
-            [executable, "queue", "--thread", chat_id, "--message", notice, "--resume"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, encoding="utf8", errors="replace", timeout=20,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except OSError as error:
-        mailbox.discard_codex_input(message_id)
-        raise BridgeError("Codex 排队命令无法启动，未发信") from error
-    except subprocess.TimeoutExpired as error:
-        raise BridgeError("Codex 排队回执超时，先核对，勿自动重发", "uncertain") from error
-
-    receipt = re.fullmatch(r"Queued message ([A-Za-z0-9._:-]{1,128}) for thread " + re.escape(chat_id) + r"\.",
-                           process.stdout.strip())
-    if process.returncode or not receipt:
-        raise BridgeError("Codex 排队回执未确认，先核对，勿自动重发", "uncertain")
-    return {"state": "accepted", "route": "codex-cli-queue",
-            "receipt": {"state": "queued", "stage": "host_queue", "native_id": receipt[1]}}
-
-
 def _codex_app_tools(local, peer, mode, text, message_id, permit):
     from codex_ipc import open_app_tools
     from delivery_ticket import consume_local
@@ -332,6 +304,10 @@ def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=
     import codex_ipc
     if peer["device_id"] != local["device_id"]:
         raise BridgeError("当前 Codex 收件入口只验证过本机，未向远端发送")
+    if native_v2(local) and (mode == "send" and not wait_idle or mode == "status" and observation is None):
+        result = _codex_app_tools(local, peer, mode, text, message_id, permit)
+        if result is not None:
+            return result
     client = codex_ipc.CodexIpc()
     sending = False
     try:
@@ -340,7 +316,7 @@ def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=
         except Exception as error:
             if not (native_v2(local) and client.handle is None and getattr(error, "winerror", None) == 2):
                 raise
-            if mode == "status" or mode == "send" and not wait_idle:
+            if mode == "status" and observation is not None:
                 result = _codex_app_tools(local, peer, mode, text, message_id, permit)
                 if result is not None:
                     return result
@@ -349,8 +325,9 @@ def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=
                 adapter = get_adapter(local, "codex", root=root)
                 asyncio.run(adapter._verified_codex_cli(peer["conversation_id"]))
                 return {"state": "stored", "exists": True}
-            if mode == "send" and not wait_idle:
-                return _queue_codex_input(local, peer, text, message_id, permit, root)
+            if mode == "send":
+                detail = "Codex 当前无法按空闲条件投递" if wait_idle else "Codex 桌面直达入口当前不可用"
+                raise BridgeError(detail + "，未送出") from error
             raise
         # Record the entry actually connected to, never the CLI/Python or an
         # environment-claimed desktop path. Metadata failure cannot block work.
@@ -612,8 +589,16 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
             for peer in peers.values() if peer.get("enabled", True) is True
         ]}
     alias = request.get("to")
+    if alias is None and lookup_id is not None and native_v2(local):
+        from result_watcher import PendingResults
+        job = PendingResults(root).latest_message(resolve_sender(), None, lookup_id)
+        if job is None:
+            return {"state": "not_found"}
+        alias = job["peer"]["alias"]
     if not isinstance(alias, str) or not alias:
         raise BridgeError("请提供收件人")
+    if mode == "send" and request["_message_mode"] and not alias.upper().startswith("A2A-"):
+        _validate_message_body(request.get("text"))
     if delivery_mode is not None and (alias.startswith("new:") or alias.upper().startswith("A2A-")):
         raise BridgeError("只有发往已有原聊天的消息可选择投递方式")
     if strict_context and alias.upper().startswith("A2A-"):
@@ -725,7 +710,6 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
             return result
         except BridgeError as error:
             if message_enabled(local):
-                from message_delivery import failure_text
                 raise BridgeError(failure_text(alias, text, error.state), error.state) from error
             raise
     message = "【AI 来信，来自 " + sender["alias"] + "，回信给 " + sender["alias"] + "】\n" + text
@@ -746,20 +730,49 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
     return reply
 
 
+def _read_body_file(name):
+    size = MAX_BODY_BYTES + len(BOM_UTF8) + 1
+    try:
+        if name == "-":
+            body = sys.stdin.buffer.read(size)
+        else:
+            with Path(name).open("rb") as stream:
+                body = stream.read(size)
+    except OSError as error:
+        raise SendInputError("无法读取指定的正文文件或输入管道") from error
+    body = body.removeprefix(BOM_UTF8)
+    _validate_body_size(len(body))
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise SendInputError("正文文件或输入管道须使用 UTF-8 文本") from error
+
+
+def _validate_windows_positional_body(text):
+    if os.name != "nt" or text is None:
+        return
+    # Leave room for a command-shell prefix that is not visible in argv.
+    command = subprocess.list2cmdline(sys.orig_argv)
+    command_units = len(command.encode("utf-16-le", errors="surrogatepass")) // 2
+    if command_units >= 8000 or "\ufffd" in text:
+        raise SendInputError("Windows 命令行正文可能已截断，请改用 --file <路径> 或 --file -")
+
+
 def main():
     output_encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("_", "-")
     ascii_only = output_encoding not in {"utf-8", "utf8", "cp65001"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("to", nargs="?")
     parser.add_argument("text", nargs="?")
-    parser.add_argument("--stdin", action="store_true")
+    parser.add_argument("--stdin", action="store_true", help="从标准输入读取含 to 和 text 的 JSON 请求")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--status", action="store_true")
-    parser.add_argument("--receive", metavar="ID", help="读取本 Codex 原聊天的外部来信")
-    parser.add_argument("--message-id", help="查询本原聊天此前发给目标的一条消息")
+    parser.add_argument("--receive", metavar="ID", help=argparse.SUPPRESS)
+    parser.add_argument("--message-id", help="查询本原聊天此前发出的一条消息")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--software", help="仅选择 --check 的本机软件依赖范围，不改变发件身份")
-    parser.add_argument("--file", type=Path)
+    parser.add_argument("--file", metavar="PATH",
+                        help="跨设备读取发件端的 UTF-8 正文文件。用 - 从输入管道读。同机可在正文中告知文件路径")
     parser.add_argument("--as", dest="sender")
     parser.add_argument("--wait-idle", type=int, default=0)
     parser.add_argument("--delivery", choices=("insert", "wait"), help="选择向当前轮追加或等当前轮结束")
@@ -775,12 +788,18 @@ def main():
             payload = read_codex_input(ROOT, chat_id, args.receive)
             print(json.dumps(payload, ensure_ascii=ascii_only), flush=True)
             return 0
+        if args.stdin and args.file is not None:
+            raise SendInputError("--stdin 和 --file 只能使用其中一个")
         if args.stdin:
             request = json.load(sys.stdin)
             if not isinstance(request, dict):
                 raise BridgeError("请求应为对象")
         else:
-            text = args.file.read_text(encoding="utf-8-sig") if args.file else args.text
+            if args.file is None:
+                _validate_windows_positional_body(args.text)
+                text = args.text
+            else:
+                text = _read_body_file(args.file)
             mode = "list" if args.list else "check" if args.check else "status" if args.status else "send"
             request = {"mode": mode, "to": args.to, "text": text, "as": args.sender,
                        "wait_idle": args.wait_idle, "debug": args.debug,
@@ -798,8 +817,12 @@ def main():
                              ensure_ascii=ascii_only), flush=True)
             return 2
         text = str(error)
-        if isinstance(request, dict) and request.get("_message_mode") and request.get("mode", "send") == "send" and not request.get("debug"):
-            from message_delivery import failure_text
+        if isinstance(error, SendInputError):
+            target = request.get("to") or args.to
+            excerpt = message_summary(request.get("text")).encode("utf-8", errors="replace").decode("utf-8")
+            summary = failure_text(target, excerpt, error.state) if target else "发送失败。"
+            text = summary + text + "。"
+        elif isinstance(request, dict) and request.get("_message_mode") and request.get("mode", "send") == "send" and not request.get("debug"):
             text = failure_text(request.get("to", ""), request.get("text", ""), error.state)
         print(json.dumps({"state": error.state, "error": text}, ensure_ascii=ascii_only), flush=True)
         return 2
@@ -807,7 +830,6 @@ def main():
         # Do not echo SDK logs, temporary credentials, or full native errors.
         text = "配置或连接检查失败（" + type(error).__name__ + "）"
         if isinstance(request, dict) and request.get("_message_mode") and request.get("mode", "send") == "send" and not request.get("debug"):
-            from message_delivery import failure_text
             text = failure_text(request.get("to", ""), request.get("text", ""))
         print(json.dumps({"state": "not_sent", "error": text},
                          ensure_ascii=ascii_only), flush=True)

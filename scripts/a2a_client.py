@@ -114,6 +114,9 @@ async def query_receipt(request, job, http=None, *, include_progress=False):
             or result.get("message_id", job["id"]) != job["id"]):
         raise ValueError("receipt does not belong to this target/message")
     receipt = normalize_receipt(result)
+    if receipt.get("created_conversation_id") and (job["peer"].get("create_chat") is not True
+                                                   or _message_target(job["peer"])[1] != "codex"):
+        raise ValueError("receipt changed the original target")
     if include_progress:
         receipt.update(activity_fields(result, matched_request=(
             result.get("message_id") == job["id"] and receipt["state"] in {"accepted", "queued"}
@@ -178,7 +181,10 @@ async def exchange_message(request, client, http):
     if delivery_mode is not None:
         message.metadata.update({"collaboration_delivery": delivery_mode})
     outgoing = SendMessageRequest(message=message)
-    outgoing.configuration.return_immediately = True
+    # A Codex creation needs the address assigned by the host before it can
+    # be continued. Ordinary sends still return as soon as possible.
+    creates_codex = peer.get("create_chat") is True and peer.get("host_software") == "codex"
+    outgoing.configuration.return_immediately = not creates_codex
     try:
         request["attempted"] = True
         async for event in client.send_message(outgoing):
@@ -231,8 +237,11 @@ async def exchange(request):
         card = await A2ACardResolver(http, base_url=url).get_agent_card()
         if token and any(origin(interface.url) != origin(url) for interface in card.supported_interfaces):
             raise ValueError("Agent Card 指向其他站点，未转送访问令牌")
+        # SDK polling forces return_immediately, even if the request asks
+        # to wait for the new Codex address to be available.
+        creates_codex = peer.get("create_chat") is True and peer.get("host_software") == "codex"
         client = ClientFactory(ClientConfig(
-            httpx_client=http, streaming=False, polling=True,
+            httpx_client=http, streaming=False, polling=not creates_codex,
             supported_protocol_bindings=["JSONRPC"], accepted_output_modes=["text/plain"],
         )).create(card)
         from message_delivery import DELIVERY_TIMING_SKILL_ID, SKILL_ID

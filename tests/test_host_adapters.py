@@ -11,6 +11,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import host_adapters as hosts
@@ -425,6 +426,85 @@ class NativeV2IdentityTests(unittest.TestCase):
             self.assertEqual(adapter.invoke(peer, "send", "body", "id"), {"state": "accepted"})
         native.assert_called_once()
         consume.assert_not_called()
+
+
+class CodexBackgroundDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.chat, self.message_id, self.turn = (str(uuid.uuid4()) for _ in range(3))
+        self.body = json.dumps({"message": "probe", "source": "minis",
+                                "source_conversation": "chat://phone/minis/test"})
+        self.permit = {"ticket": "fixture", "task_id": self.message_id, "action": "task", "allow_busy": True}
+        self.server = SimpleNamespace(ready=mock.AsyncMock(), request=mock.AsyncMock())
+        self.adapter = hosts.get_adapter({"device_id": "pc", "a2a": {"native_chat_protocol": 2}},
+                                         "codex", {}, codex_server=self.server)
+        for patcher in (mock.patch.object(self.adapter, "_codex_executable", return_value="fixture-codex"),
+                        mock.patch("send._codex_app_tools", return_value=None)):
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        claim = mock.patch("delivery_ticket.consume_local", return_value=self.permit)
+        self.addCleanup(claim.stop)
+        self.claim = claim.start()
+
+    def thread(self, status):
+        return {"thread": {"id": self.chat, "status": {"type": status}, "ephemeral": False}}
+
+    def requested(self):
+        return [call.args[0] for call in self.server.request.await_args_list]
+
+    async def test_resumes_exact_unloaded_original_with_three_fields(self):
+        self.server.request.side_effect = [self.thread("notLoaded"), self.thread("idle"),
+                                           {"turn": {"id": self.turn}}, {}]
+        result = await self.adapter.deliver(self.chat, self.body, self.message_id, wait_idle=0, permit=self.permit)
+        self.assertEqual(result["receipt"]["native_id"], self.turn)
+        self.assertEqual(self.requested(), ["thread/read", "thread/resume", "turn/start", "thread/unsubscribe"])
+        resume = self.server.request.await_args_list[1].args[1]
+        self.assertEqual(resume, {"threadId": self.chat, "excludeTurns": True})
+        first = self.server.request.await_args_list[2].args[1]
+        self.assertEqual(first["threadId"], self.chat)
+        self.assertEqual(first["input"], [])
+        self.assertEqual(json.loads(first["toolOutput"]["output"]), json.loads(self.body))
+        self.claim.assert_called_once()
+
+    async def test_active_inserts_without_resuming_or_waiting(self):
+        self.server.request.side_effect = [self.thread("active"), {"turn": {"id": self.turn}}, {}]
+        result = await self.adapter.deliver(self.chat, self.body, self.message_id, wait_idle=0, permit=self.permit)
+        self.assertEqual(self.requested(), ["thread/read", "turn/start", "thread/unsubscribe"])
+        self.assertEqual(result["receipt"]["state"], "accepted")
+
+    async def test_existing_desktop_entry_does_not_start_another_writer(self):
+        receipt = {"state": "accepted", "stage": "native_host"}
+        with mock.patch("send._codex_app_tools", return_value={"receipt": receipt}):
+            result = await self.adapter.deliver(self.chat, self.body, self.message_id, wait_idle=0, permit=self.permit)
+        self.assertEqual(result["receipt"], receipt)
+        self.server.ready.assert_not_awaited()
+        self.claim.assert_not_called()
+
+    async def test_explicit_wait_checks_idle_before_submitting(self):
+        self.server.request.side_effect = [self.thread("active"), self.thread("idle"),
+                                           {"turn": {"id": self.turn}}, {}]
+        permit = {**self.permit, "allow_busy": False}
+        with mock.patch("host_adapters.asyncio.sleep", new=mock.AsyncMock()):
+            await self.adapter.deliver(self.chat, self.body, self.message_id, wait_idle=3, permit=permit)
+        self.assertEqual(self.requested(), ["thread/read", "thread/read", "turn/start", "thread/unsubscribe"])
+
+    async def test_writer_refusal_does_not_submit_or_consume(self):
+        self.server.request.side_effect = [self.thread("notLoaded"), RuntimeError("writer busy")]
+        with self.assertRaises(BridgeError) as caught:
+            await self.adapter.deliver(self.chat, self.body, self.message_id, wait_idle=0, permit=self.permit)
+        self.assertEqual(caught.exception.state, "not_sent")
+        self.assertEqual(self.requested(), ["thread/read", "thread/resume"])
+        self.claim.assert_not_called()
+
+    async def test_create_returns_host_address_even_if_first_delivery_uncertain(self):
+        allocated = str(uuid.uuid4())
+        self.server.request.side_effect = [self.thread("idle"), TimeoutError(), {}]
+        permit = {**self.permit, "operation": "create_chat"}
+        result = await self.adapter.create_chat(allocated, self.body, self.message_id, wait_idle=0, permit=permit)
+        self.assertEqual(self.requested(), ["thread/start", "turn/start", "thread/unsubscribe"])
+        self.assertEqual(self.server.request.await_args_list[1].args[1]["threadId"], self.chat)
+        self.assertEqual(result["receipt"], {"state": "uncertain", "stage": "relay",
+                                             "created_conversation_id": self.chat})
+        self.claim.assert_called_once()
 
 
 class NativeV2DirectoryTests(unittest.IsolatedAsyncioTestCase):

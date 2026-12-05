@@ -39,10 +39,13 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.created, self.prompts, self.permissions, self.attempts = [], [], [], []
         self.known, self.behavior = set(), "normal"
+        self.codex_created_id = None
         await fixtures.NativeGateway.asyncSetUp(self)
         def adapter(local, software, *args):
             return type("Adapter", (), {"capabilities": lambda this: {
-                "software": software, "create_chat_supported": software == "workbuddy"}})()
+                "software": software, "create_chat_supported": (
+                    software == "workbuddy" or software == "codex" and self.codex_created_id is not None
+                )}})()
         self.adapters = patch("host_adapters.get_adapter", side_effect=adapter)
         self.adapters.start()
 
@@ -73,6 +76,11 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
             self.known.add(target["conversation_id"])
             if self.behavior == "uncertain_after_create":
                 raise BridgeError("synthetic creation response lost", "uncertain")
+            if target["software"] == "codex":
+                self.known.add(self.codex_created_id)
+                self.prompts.append((self.codex_created_id, json.loads(text)["message"]))
+                return {"receipt": {"state": "accepted", "stage": "native_host",
+                                    "created_conversation_id": self.codex_created_id}}
         self.prompts.append((target["conversation_id"], json.loads(text)["message"]))
         return self.native_result
 
@@ -117,6 +125,30 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.prompts, [(target["conversation_id"], "first message")])
         self.assertEqual(self.attempts, ["create_chat"])
         self.assertEqual(json.loads(row["target_ref"]), chat_ref(target))
+
+    async def test_codex_create_keeps_request_binding_and_returns_actual_continuation_address(self):
+        self.codex_created_id = str(uuid.uuid4())
+        source, target = fixtures.ref(conversation="source"), self.target("codex")
+        actual = {**target, "conversation_id": self.codex_created_id}
+        async with self.sdk(source) as (sdk, _):
+            message_id, task = await self.submit(sdk, target, create=True)
+            done = await self.terminal(sdk, task.id)
+            receipt = MessageToDict(done.metadata)["collaboration_receipt"]
+            self.assertEqual(receipt["created_conversation_id"], actual["conversation_id"])
+            self.assertEqual(receipt["target_ref"], chat_ref(target))
+            await self.submit(sdk, target, create=True, message_id=message_id)
+            _, follow = await self.submit(sdk, actual, body="follow-up")
+            self.assertEqual(MessageToDict((await self.terminal(sdk, follow.id)).metadata)
+                             ["collaboration_receipt"]["state"], "accepted")
+        self.assertEqual(self.attempts, ["create_chat", "deliver"])
+        self.assertEqual(self.prompts, [(actual["conversation_id"], "first message"),
+                                       (actual["conversation_id"], "follow-up")])
+        stored = PendingResults(self.root)
+        peer = {**peer_from_ref(target), "create_chat": True}
+        job_id = stored.prepare_message(source, peer, message_id, "first message")
+        stored.record_receipt(job_id, receipt)
+        self.assertEqual(stored.receipt_status(job_id)["to"], to_address(actual))
+        self.assertEqual(stored.latest_message(source, peer_from_ref(actual), message_id)["id"], job_id)
 
     async def test_same_id_cannot_change_create_intent_or_initial_body(self):
         async with self.sdk(fixtures.ref(conversation="source")) as (sdk, _):

@@ -1,6 +1,7 @@
 """Conversation messages and bounded, machine-only delivery receipts."""
 import hashlib
 import json
+import uuid
 
 from access_policy import chat_ref, compact, registration_alias
 from chat_address import conversation_label, from_address
@@ -78,6 +79,14 @@ def normalize_receipt(value):
             if not isinstance(native_id, str) or not native_id or len(native_id) > 200 or any(ord(c) < 32 for c in native_id):
                 raise BridgeError("原生收件标记无效", "uncertain")
             result[key] = native_id
+    created_id = value.get("created_conversation_id")
+    if created_id is not None:
+        try:
+            if state not in {"accepted", "uncertain"} or str(uuid.UUID(created_id)) != created_id:
+                raise ValueError()
+        except (TypeError, ValueError, AttributeError) as error:
+            raise BridgeError("新建聊天回执没有有效的宿主编号", "uncertain") from error
+        result["created_conversation_id"] = created_id
     return result
 
 

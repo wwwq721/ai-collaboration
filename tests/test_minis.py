@@ -288,25 +288,37 @@ class MinisAdapterTests(unittest.TestCase):
             minis.wait_for_idle("root", 5, runner=unknown)
 
     def test_send_schedules_explicit_follow_up_and_returns_task_id(self):
-        runner = Runner(
+        cli = Runner(
             completed(status("root")),
             completed(created_task("task-123", "a2a-m-123", "root")),
         )
+        body = json.dumps({
+            "message": ("跨设备长正文\r\n" * 1000) + "完整末行",
+            "source": "codex", "source_conversation": "chat://test-pc/codex/test-chat",
+        }, ensure_ascii=False)
+
+        def runner(argv, **kwargs):
+            if argv[0] == "minis-scheduled":
+                self.assertNotIn("--prompt", argv)
+                prompt_file = Path(argv[argv.index("--prompt-file") + 1])
+                self.assertEqual(prompt_file.read_bytes(), body.encode("utf-8"))
+            return cli(argv, **kwargs)
+
         result = minis.invoke(
-            {"device_id": "phone"}, {"conversation_id": "root"}, "send",
-            "【AI 来信】\n请处理", "m-123", source="laptop", wait_idle=10, runner=runner,
+            {"device_id": "phone"}, {"conversation_id": "root"}, "send", body, "m-123",
+            source="laptop", wait_idle=10, runner=runner,
         )
         self.assertEqual(result, {
             "state": "accepted", "scheduled_task_id": "task-123", "route": "follow-up",
         })
-        argv = runner.calls[1][0]
+        argv = cli.calls[1][0]
         self.assertEqual(argv[:7], ["minis-scheduled", "create", "--target", "follow-up",
                                     "--session", "root", "--after"])
         self.assertEqual(argv[7], "1s")
         self.assertIn("--label", argv)
         self.assertIn("a2a-m-123", argv)
-        self.assertEqual(argv[argv.index("--prompt") + 1], "【AI 来信】\n请处理")
-        self.assertEqual(runner.calls[1][1]["timeout"], 30)
+        self.assertFalse(Path(argv[argv.index("--prompt-file") + 1]).exists())
+        self.assertEqual(cli.calls[1][1]["timeout"], 30)
 
     def test_ambiguous_schedule_results_are_uncertain_and_not_retried(self):
         for schedule_result in (
@@ -322,6 +334,8 @@ class MinisAdapterTests(unittest.TestCase):
             self.assertEqual(caught.exception.state, "uncertain")
             self.assertNotIn("secret prompt", str(caught.exception))
             self.assertEqual(len(runner.calls), 2)
+            argv = runner.calls[1][0]
+            self.assertFalse(Path(argv[argv.index("--prompt-file") + 1]).exists())
 
     def test_unreadable_or_mismatched_status_does_not_prove_session(self):
         for result in (completed({"ok": True, "data": {"title": "some chat"}}),

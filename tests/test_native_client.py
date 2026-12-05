@@ -75,6 +75,7 @@ class NativeClientIntegration(unittest.IsolatedAsyncioTestCase):
         self.book_path.write_text(json.dumps({"version": 1, "peers": {}}), encoding="utf8")
         self.original_book = self.book_path.read_bytes()
         self.calls, self.wire, self.native_reads, self.launches = [], [], [], []
+        self.codex_created_id = None
 
         # Keep current_chat and verify_target real. Only the final native read
         # is substituted, so the test never reads a real host or real config.
@@ -119,7 +120,11 @@ class NativeClientIntegration(unittest.IsolatedAsyncioTestCase):
             if (await client.post("/collaboration/consume", json=proof)).status_code != 200:
                 raise BridgeError("synthetic native handoff rejected")
         self.calls.append({"target": ref_dict(target), "payload": json.loads(text), "task_id": task_id})
-        return {"state": "accepted", "receipt": {"state": "accepted", "stage": "native_host", "native_id": "synthetic-native"}}
+        receipt = {"state": "accepted", "stage": "native_host", "native_id": "synthetic-native"}
+        if permit.get("operation") == "create_chat" and target["software"] == "codex":
+            await asyncio.sleep(.1)
+            receipt["created_conversation_id"] = self.codex_created_id
+        return {"state": "accepted", "receipt": receipt}
 
     def request(self, source, target, *, mode="send", body="fixture message", message_id=None, task_id=None):
         return {"root": str(self.root), "local": self.local,
@@ -426,6 +431,31 @@ class NativeClientIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.sends_on_wire()), 1)
         self.assertTrue(self.sends_on_wire()[0][1]["collaboration_create"])
         self.assertEqual(self.book_path.read_bytes(), self.original_book)
+
+    async def test_codex_create_waits_for_host_address_and_status_can_use_only_message_id(self):
+        source = chat("codex-create-source")
+        self.codex_created_id = str(uuid.uuid4())
+        expected_address = to_address(chat(self.codex_created_id))
+        with self.host(source), self.bridge_directory(), self.bridge_subprocess(), \
+             patch.object(NativeAdapter, "capabilities", return_value={
+                 "software": "codex", "create_chat_supported": True,
+             }):
+            result = await asyncio.to_thread(send.run, {
+                "to": "new:codex", "text": "first message", "debug": True,
+            }, self.root)
+            status = await asyncio.to_thread(send.run, {
+                "mode": "status", "lookup_id": result["message_id"],
+            }, self.root)
+        self.assertEqual(result["state"], "accepted")
+        self.assertEqual(result["to"], expected_address)
+        self.assertEqual(status["to"], expected_address)
+        self.assertNotEqual(self.calls[0]["target"]["conversation_id"], self.codex_created_id)
+        self.assertEqual(len(self.sends_on_wire()), 1)
+        with self.host(chat("different-sender")):
+            other = await asyncio.to_thread(send.run, {
+                "mode": "status", "lookup_id": result["message_id"],
+            }, self.root)
+        self.assertEqual(other, {"state": "not_found"})
 
     async def test_unsupported_create_does_not_register_or_submit_a_message(self):
         source = chat("unsupported-create-source")

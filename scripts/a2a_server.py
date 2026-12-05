@@ -170,12 +170,13 @@ class BearerAccess:
         await self.app(scope, replay, send)
 
 
-async def native_deliver(root, local, alias, text, message_id, wait_idle, *, permit=None):
+async def native_deliver(root, local, alias, text, message_id, wait_idle, *, permit=None, codex_server=None):
     from host_adapters import deliver_local
     _, peers = load_config(root)
     peer = (peer_from_ref(from_address(alias)) if native_enabled(local) and alias.startswith("chat://")
             else peers[alias.casefold()])
-    return await deliver_local(root, local, peers, peer, text, message_id, source="A2A", wait_idle=wait_idle, permit=permit)
+    return await deliver_local(root, local, peers, peer, text, message_id,
+                               source="A2A", wait_idle=wait_idle, permit=permit, codex_server=codex_server)
 
 
 class DesktopExecutor(AgentExecutor):
@@ -532,6 +533,10 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         raise ValueError("设备和原聊天身份使用保留前缀")
     managed = config.get("managed_ui") is True
     native_protocol = native_enabled(local)
+    codex_server = None
+    if native_protocol and deliver is native_deliver and local.get("platform") != "minis":
+        from codex_ipc import CodexAppServer
+        codex_server = CodexAppServer()
     messages = config.get("message_delivery") is True or native_protocol
     if managed or messages:
         tokens.update({"chat:" + alias: token for alias, token in config.get("chat_tokens", {}).items()})
@@ -567,6 +572,11 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     stores, routes, handlers = {}, [], []
     resumed_tasks, result_dispatches = set(), {}
     delivery_locks, delivery_users = {}, {}
+
+    def local_adapter(software):
+        from host_adapters import get_adapter
+        options = {"codex_server": codex_server} if codex_server is not None and software == "codex" else {}
+        return get_adapter(local, software, peers, root, **options)
 
     def task_store(row):
         if native_protocol and row["agent"].startswith("chat://"):
@@ -646,14 +656,14 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
             encoded = encode_payload(payload)
             allow_busy = decision["busy"] and not force_idle and delivery is None
             if delivery == "insert":
-                from host_adapters import get_adapter
-                capabilities = get_adapter(local, target["software"], peers, root).capabilities()
+                capabilities = local_adapter(target["software"]).capabilities()
                 if inspect.isawaitable(capabilities):
                     capabilities = await capabilities
                 allow_busy = capabilities.get("busy_insert_supported") is True
             permit = bridge.issue(task_id, target, encoded, task_id, "task", allow_busy, wait_idle, operation=operation)
+            options = {"codex_server": codex_server} if codex_server is not None and target["software"] == "codex" else {}
             return await deliver(root, local, target["alias"], encoded, task_id,
-                                 0 if allow_busy and delivery == "insert" else wait_idle, permit=permit)
+                                 0 if allow_busy and delivery == "insert" else wait_idle, permit=permit, **options)
         if delivery == "wait" and wait_idle <= 0:
             raise BridgeError("等待当前轮的时限未配置，未投递")
         return await devices.deliver(target["device_id"], target["alias"], target["conversation_id"],
@@ -679,8 +689,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 result = await devices.control(peer["device_id"], "capabilities", {"software": peer["software"]})
                 result = devices.network_capabilities(result)
             else:
-                from host_adapters import get_adapter
-                result = get_adapter(local, peer["software"], peers, root).capabilities()
+                result = local_adapter(peer["software"]).capabilities()
                 if inspect.isawaitable(result):
                     result = await result
             result = devices.control_response("capabilities", {"software": peer["software"]}, result, peer["device_id"])
@@ -928,7 +937,11 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                     if isinstance(result, BaseException):
                         log.warning("shutdown", extra={"event": "shutdown_task_error", "error_type": type(result).__name__})
             finally:
-                await engine.dispose()
+                try:
+                    if codex_server is not None:
+                        await codex_server.close()
+                finally:
+                    await engine.dispose()
             log.info("stopped", extra={"event": "service_stopped"})
 
     async def cleaner(now=None):
@@ -960,15 +973,16 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     routes.append(Route("/collaboration/receipts/{message_id}", receipt_status, methods=["GET"]))
 
     async def observe_delivery(receipt, delivery_id):
-        from host_adapters import get_adapter, observe_adapter
+        from host_adapters import observe_adapter
         device_id, software, chat_id = receipt["target_ref"]
+        chat_id = receipt.get("created_conversation_id", chat_id)
         tracking = {}
         if receipt["state"] in {"accepted", "queued"} and receipt.get("native_id"):
             tracking = {key: receipt[key] for key in ("native_id", "native_request_id", "stage") if key in receipt}
             tracking["delivery_id"] = delivery_id
         try:
             if device_id == local["device_id"]:
-                adapter = get_adapter(local, software, peers, root)
+                adapter = local_adapter(software)
                 observed = await asyncio.wait_for(observe_adapter(adapter, chat_id, tracking), 9)
             else:
                 observed = await devices.control(device_id, "observe_status", {

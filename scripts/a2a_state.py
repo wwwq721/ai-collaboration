@@ -135,7 +135,7 @@ class Mailbox:
                                ("external_result", "TEXT"), ("external_result_at", "REAL"),
                                ("external_result_state", "TEXT"),
                                ("operation", "TEXT NOT NULL DEFAULT 'deliver'"),
-                               ("create_marker", "TEXT"), ("codex_input", "TEXT"),
+                               ("create_marker", "TEXT"), ("created_conversation_id", "TEXT"), ("codex_input", "TEXT"),
                                ("codex_input_expires", "REAL")]:
                 if name not in columns:
                     db.execute("ALTER TABLE replies ADD COLUMN " + name + " " + kind)
@@ -233,29 +233,11 @@ class Mailbox:
             self.limits.check_storage(db, self.path.parent)
             return dict(db.execute("SELECT * FROM replies WHERE task_id=?", (task_id,)).fetchone()), True
 
-    def queue_codex_input(self, task_id, target, text):
-        from access_policy import chat_ref
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            self.limits.check_storage(db, self.path.parent, len(text.encode("utf8")))
-            updated = db.execute(
-                "UPDATE replies SET codex_input=?,codex_input_expires=? "
-                "WHERE task_id=? AND mode='message' AND operation='deliver' AND target_ref=? "
-                "AND issued_at IS NOT NULL AND state='waiting' AND receipt_state='waiting' AND codex_input IS NULL",
-                (text, time.time() + self.limits.metadata_ttl_seconds, task_id, json.dumps(chat_ref(target))),
-            )
-            if updated.rowcount != 1:
-                raise BridgeError("Codex 来信与本次已许可的原聊天投递不符")
-
-    def discard_codex_input(self, task_id):
-        with self.connect() as db:
-            db.execute("UPDATE replies SET codex_input=NULL,codex_input_expires=NULL WHERE task_id=?", (task_id,))
-
     @staticmethod
     def _receipt_result(row):
         result = {"message_id": row["message_id"], "target_ref": json.loads(row["target_ref"]),
                   "state": row["receipt_state"] or "waiting", "stage": row["receipt_stage"] or "relay"}
-        for key in ("native_id", "native_request_id"):
+        for key in ("native_id", "native_request_id", "created_conversation_id"):
             if row[key]:
                 result[key] = row[key]
         return result
@@ -286,14 +268,21 @@ class Mailbox:
             return self._receipt_result(row)
         if receipt["state"] in {"accepted", "queued"} and not row["issued_at"]:
             raise BridgeError("消息尚未取得实际投递许可")
+        created_id = receipt.get("created_conversation_id")
+        if created_id is not None and (row["operation"] != "create_chat" or not row["issued_at"]
+                                      or json.loads(row["target_ref"])[1] != "codex"):
+            raise BridgeError("宿主新建编号未绑定已许可的 Codex 创建请求")
+        if row["created_conversation_id"] and created_id != row["created_conversation_id"]:
+            raise BridgeError("宿主新建编号与本次创建回执冲突")
         if receipt["state"] == "waiting" and current != "waiting":
             return self._receipt_result(row)
         state = {"accepted": "done", "queued": "done", "not_sent": "failed",
                  "uncertain": "uncertain", "waiting": "waiting"}[receipt["state"]]
         finished = None if state == "waiting" else time.time()
-        db.execute("UPDATE replies SET receipt_state=?,receipt_stage=?,native_id=?,native_request_id=?,state=?,"
+        db.execute("UPDATE replies SET receipt_state=?,receipt_stage=?,native_id=?,native_request_id=?,"
+                   "created_conversation_id=?,state=?,"
                    "finished=coalesce(finished,?),result=NULL WHERE task_id=?",
-                   (receipt["state"], receipt["stage"], receipt.get("native_id"), receipt.get("native_request_id"), state,
+                   (receipt["state"], receipt["stage"], receipt.get("native_id"), receipt.get("native_request_id"), created_id, state,
                     finished, row["task_id"]))
         return self._receipt_result(db.execute("SELECT * FROM replies WHERE task_id=?", (row["task_id"],)).fetchone())
 

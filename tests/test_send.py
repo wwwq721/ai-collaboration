@@ -329,6 +329,85 @@ class DependencyDiagnosticTests(unittest.TestCase):
         self.assertEqual(json.loads(process.stdout), {"args": ["--check", "--software", "codex"]})
 
 
+class MessageInputTests(unittest.TestCase):
+    def cli(self, *args, stdin=b""):
+        with io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8") as stream, \
+             mock.patch.object(sys, "stdin", stream), \
+             mock.patch.object(sys, "argv", ["send.py", *args]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            code = send.main()
+        return code, json.loads(output.getvalue())
+
+    def test_long_utf8_text_passes_unchanged_through_file_and_pipe(self):
+        body = ("中文长正文\r\n" * 1200) + "末尾"
+        data = b"\xef\xbb\xbf" + body.encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "body.txt"
+            path.write_bytes(data)
+            with mock.patch.object(send, "run", return_value={"state": "accepted"}) as run:
+                for source, stdin in ((str(path), b""), ("-", data)):
+                    with self.subTest(source=source):
+                        code, result = self.cli("Minis", "--file", source, stdin=stdin)
+                        self.assertEqual(code, 0)
+                        self.assertEqual(result, {"state": "accepted"})
+                        self.assertEqual(run.call_args.args[0]["text"], body)
+
+    def test_oversize_read_is_rejected_without_a_send(self):
+        body = "中".encode("utf-8") * 24000
+        with mock.patch.object(send, "run") as run:
+            code, result = self.cli("Minis", "--file", "-", stdin=body)
+        self.assertEqual(code, 2)
+        self.assertEqual(result["state"], "not_sent")
+        self.assertIn("正文超过 64 KiB", result["error"])
+        self.assertIn("Minis", result["error"])
+        run.assert_not_called()
+
+    def test_json_send_also_rejects_oversize_before_target_lookup(self):
+        request = {"to": "Minis", "text": "中文" * 12000}
+        local = {"device_id": "here", "a2a": {"message_delivery": True}}
+        with mock.patch.object(send, "load_config", return_value=(local, {})), \
+             mock.patch.object(send, "resolve_target") as resolve:
+            code, result = self.cli("--stdin", stdin=json.dumps(request).encode("utf-8"))
+        self.assertEqual(code, 2)
+        self.assertEqual(result["state"], "not_sent")
+        self.assertIn("正文超过 64 KiB", result["error"])
+        resolve.assert_not_called()
+
+    def test_pipe_and_json_options_do_not_compete_for_stdin(self):
+        with mock.patch.object(send, "_read_body_file") as read, \
+             mock.patch.object(send.json, "load") as load:
+            code, result = self.cli("Minis", "--file", "-", "--stdin")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["state"], "not_sent")
+        self.assertIn("只能使用其中一个", result["error"])
+        read.assert_not_called()
+        load.assert_not_called()
+
+    def test_windows_detects_near_limit_and_replacement_character(self):
+        for body in ("x" * 8100, "疑似不完整\ufffd"):
+            with self.subTest(body_length=len(body)), \
+                 mock.patch.object(send.os, "name", "nt"), \
+                 mock.patch.object(sys, "orig_argv", ["python.exe", "send.py", "Minis", body]), \
+                 mock.patch.object(send, "run") as run:
+                code, result = self.cli("Minis", body)
+                self.assertEqual(code, 2)
+                self.assertEqual(result["state"], "not_sent")
+                self.assertIn("截断", result["error"])
+                self.assertIn("--file -", result["error"])
+                run.assert_not_called()
+
+    def test_normal_positionals_preserve_text_on_both_platforms(self):
+        for platform_name, body in (("nt", "收到"), ("posix", "x" * 8100)):
+            with self.subTest(platform=platform_name), \
+                 mock.patch.object(send.os, "name", platform_name), \
+                 mock.patch.object(sys, "orig_argv", ["python", "send.py", "Minis", body]), \
+                 mock.patch.object(send, "run", return_value={"state": "accepted"}) as run:
+                code, result = self.cli("Minis", body)
+                self.assertEqual(code, 0)
+                self.assertEqual(result, {"state": "accepted"})
+                self.assertEqual(run.call_args.args[0]["text"], body)
+
+
 class ReceiptTests(unittest.TestCase):
     def test_malformed_or_duplicate_native_receipt_is_uncertain(self):
         for output in ('{"event":broken', "", '{"event":"result","result":{}}\n' * 2):

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 from workbuddy import BridgeError
@@ -354,16 +355,28 @@ def invoke(local, peer, mode, text="", message_id=None, source="", wait_idle=0,
         raise BridgeError("Minis 原生投递需要有效的唯一消息号")
 
     label_id = re.sub(r"[^A-Za-z0-9._:-]", "-", message_id)
-    argv = [
-        "minis-scheduled", "create", "--target", "follow-up", "--session", target,
-        "--after", "1s", "--label", "a2a-" + label_id, "--prompt", text,
-    ]
-    # From this point the scheduler may have accepted the task even when the
-    # process exits abnormally or its receipt is unreadable. Never retry here.
+    # --prompt carries the body through argv, and the scheduler truncates it at
+    # about 8 KiB in the middle of a UTF-8 sequence. --prompt-file has no such
+    # cap; the file is read when the task is created, so it can go right after.
+    handle, body_path = tempfile.mkstemp(prefix="a2a-body-", suffix=".md")
     try:
-        result = _run(argv, runner, root=root)
-    except Exception as error:
-        raise BridgeError("Minis 定时任务结果不明，请核对原任务，勿自动重发", "uncertain") from error
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        argv = [
+            "minis-scheduled", "create", "--target", "follow-up", "--session", target,
+            "--after", "1s", "--label", "a2a-" + label_id, "--prompt-file", body_path,
+        ]
+        # From this point the scheduler may have accepted the task even when the
+        # process exits abnormally or its receipt is unreadable. Never retry here.
+        try:
+            result = _run(argv, runner, root=root)
+        except Exception as error:
+            raise BridgeError("Minis 定时任务结果不明，请核对原任务，勿自动重发", "uncertain") from error
+    finally:
+        try:
+            os.unlink(body_path)
+        except OSError:
+            pass
     if getattr(result, "returncode", 1) != 0:
         raise BridgeError("Minis 定时任务未返回可确认的接纳结果，请核对后再处理", "uncertain")
     payload = _json_result(result, uncertain=True)
