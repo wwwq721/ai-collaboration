@@ -12,20 +12,10 @@
 ## 安装与配置
 
 1. 在 DSH 的插件页选择“添加本地插件”，指向协作包安装目录下的 `dsh-bridge` 文件夹；或在 DSH 里让助手用 `plugin_manager install_bundle` 安装该目录。
-2. 首次激活时，桥会在本机生成一个共享令牌文件和一个状态文件（只在这些位置，不进入公开包）：
+2. 首次激活时，桥会在本机生成一个共享令牌文件，并持续写出自己的监听地址（只在这些位置，不进入公开包）：
    - `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.token`
-   - `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.json`
-3. 协作包的 `local.json` 增加可选键：
-
-   ```json
-   "dsh_bridge": {
-     "base_url": "http://127.0.0.1:49785",
-     "token_file": "C:\\Users\\<你>\\AppData\\Local\\ai-collaboration\\dsh-bridge.token",
-     "timeout": 30
-   }
-   ```
-
-   省略 `base_url` 时读状态文件里的实际监听地址；省略 `token_file` 时用上面的默认路径。
+   - `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.json`（含 `protocol`、`base_url`、`bridge_version`、`written_at`）
+3. 协作包不保存桥配置，只读上面两个文件。DSH 换端口或重启后桥会重写状态文件，包侧下一次调用自动跟到新地址，不需要改 `local.json`。
 
 ## 协议
 
@@ -37,4 +27,4 @@
 - 不创建会话：`new:本机/dsh` 会被明确拒绝，请先用已有会话的标题或 `chat://` 完整地址。
 - 注入的是用户消息；界面上与用户自己输入的消息同形，靠正文开头的来源框区分。
 - 依赖 DSH 的 `sessionController` 与 `webServer` 两个 Host 服务。DSH 升级后需要复核这两个接口。
-- 桥不保存消息内容；令牌只在本机进程和协作包的私密配置之间使用，不写日志、不回显。
+- 桥不保存消息内容；令牌只在桥进程和协作包读取的私密文件之间使用，不写日志、不回显。

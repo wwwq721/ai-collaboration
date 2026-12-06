@@ -73,10 +73,24 @@ class TransportTests(unittest.TestCase):
             "/collab/dsh/v1/messages": (200, {"ok": True, "state": "accepted", "nativeId": "m1"}),
         }
         Handler.received = []
-        self.local = {"dsh_bridge": {"base_url": f"http://127.0.0.1:{self.port}", "token": "secret"}}
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.state = Path(self.directory.name) / "dsh-bridge.json"
+        self.token = Path(self.directory.name) / "dsh-bridge.token"
+        self.token.write_text("secret\n", encoding="utf-8")
 
-    def transport(self, local=None):
-        return dsh_transport.DshTransport(local or self.local)
+    def transport(self, base=None, token="secret", state=True):
+        base = base or f"http://127.0.0.1:{self.port}"
+        if state:
+            self.state.write_text(json.dumps({"protocol": 1, "base_url": base}), encoding="utf-8")
+        else:
+            self.state.unlink(missing_ok=True)
+        if token is None:
+            token_path = Path(self.directory.name) / "missing-token"
+        else:
+            self.token.write_text(token + "\n", encoding="utf-8")
+            token_path = self.token
+        return dsh_transport.DshTransport(state_file=self.state, token_file=token_path)
 
     def test_health_requires_matching_protocol(self):
         self.assertEqual(self.transport().health()["protocol"], 1)
@@ -111,9 +125,8 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(raised.exception.state, "not_sent")
 
     def test_http_401_is_not_sent(self):
-        self.local["dsh_bridge"]["token"] = "wrong"
         with self.assertRaises(BridgeError) as raised:
-            self.transport().health()
+            self.transport(token="wrong").health()
         self.assertEqual(raised.exception.state, "not_sent")
 
     def test_http_500_after_post_is_uncertain(self):
@@ -122,19 +135,14 @@ class TransportTests(unittest.TestCase):
             self.transport().send("m3", "session-a", "x", "codex")
         self.assertEqual(raised.exception.state, "uncertain")
 
-    def test_token_file_is_read(self):
-        with tempfile.TemporaryDirectory() as directory:
-            token = Path(directory) / "token"
-            token.write_text("secret\n", encoding="utf-8")
-            local = {"dsh_bridge": {"base_url": f"http://127.0.0.1:{self.port}",
-                                    "token_file": str(token)}}
-            self.assertEqual(self.transport(local).health()["protocol"], 1)
+    def test_published_state_is_the_only_address_source(self):
+        self.assertEqual(self.transport().health()["protocol"], 1)
+        with self.assertRaises(BridgeError):
+            self.transport(state=False).health()
 
     def test_missing_token_fails_closed(self):
-        local = {"dsh_bridge": {"base_url": f"http://127.0.0.1:{self.port}",
-                                "token_file": "Z:/missing/token"}}
         with self.assertRaises(BridgeError):
-            self.transport(local).health()
+            self.transport(token=None).health()
 
     def test_base_url_must_be_loopback_root(self):
         for value in ("http://example.com", "http://127.0.0.1:1/path", "https://user:pass@127.0.0.1",
@@ -147,12 +155,12 @@ class TransportTests(unittest.TestCase):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             closed_port = probe.getsockname()[1]
-        local = {"dsh_bridge": {"base_url": f"http://127.0.0.1:{closed_port}", "token": "secret"}}
+        base = f"http://127.0.0.1:{closed_port}"
         with self.assertRaises(BridgeError) as raised:
-            self.transport(local).health()
+            self.transport(base).health()
         self.assertEqual(raised.exception.state, "not_sent")
         with self.assertRaises(BridgeError) as raised:
-            self.transport(local).send("m4", "session-a", "x", "codex")
+            self.transport(base).send("m4", "session-a", "x", "codex")
         self.assertEqual(raised.exception.state, "uncertain")
 
 

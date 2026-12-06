@@ -289,7 +289,29 @@ class ResultWatcherTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(exchange.call_args.args[0]["proxy_url"])
 
 
-class BackgroundLifecycleTests(unittest.TestCase):
+    async def test_tailnet_message_receipt_resolves_the_current_address(self):
+        self.local["network"] = {"mode": "tailnet"}
+        self.local["a2a"] = {"task_timeout": 10, "idle_wait_seconds": 1, "native_chat_protocol": 2,
+                             "port": 8788, "tokens": {"local": "local-token"}}
+        pending = self.store()
+        origin = {"device_id": "phone", "software": "dsh", "conversation_id": "sender-chat"}
+        peer = {"alias": "chat://phone/dsh/receiver-chat", "device_id": "phone", "software": "a2a",
+                "host_software": "dsh", "conversation_id": "receiver-chat", "native_chat": True}
+        job_id = str(uuid.uuid4())
+        pending.prepare_message(origin, peer, job_id, "hello")
+        self.assertNotIn("url", pending.get(job_id)["peer"])
+        watcher = ResultWatcher(self.root, self.local, [], clock=self.clock)
+        receipt = {"state": "accepted", "stage": "native_host"}
+        with mock.patch("tailnet_client.prepare", lambda value: {**value, "_tailnet_backends": []}), \
+             mock.patch("tailnet_client.native_url",
+                        lambda local, device: "http://127.0.0.1:8788/native/v2"), \
+             mock.patch("a2a_client.query_receipt", new=mock.AsyncMock(return_value=receipt)) as query:
+            self.assertEqual(await watcher._query_message(pending.get(job_id)), receipt)
+        sent = query.call_args.args[0]
+        self.assertTrue(sent["peer"]["local_a2a"])
+        self.assertEqual(sent["peer"]["url"], "http://127.0.0.1:8788/native/v2")
+
+
     def test_background_thread_does_not_block_receiver_and_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

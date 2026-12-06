@@ -182,16 +182,26 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(self.adapter.wait_for_idle("session-a", 0))
 
     def test_check_dependencies_is_local_only(self):
-        token = self.root / "token"
+        import dsh_transport
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        token = Path(directory.name) / "token"
         token.write_text("secret\n", encoding="utf-8")
-        self.local["dsh_bridge"] = {"base_url": "http://127.0.0.1:49785", "token_file": str(token)}
-        result = self.adapter.check_dependencies()
-        self.assertTrue(result["dsh_bridge_address"])
-        self.assertTrue(result["dsh_bridge_token"])
-        self.assertTrue(result["dsh_bridge_bundle"])
-        self.local["dsh_bridge"]["base_url"] = "http://example.com"
-        self.assertFalse(self.adapter.check_dependencies()["dsh_bridge_address"])
-        self.local["dsh_bridge"]["base_url"] = "http://127.0.0.1:49785"
+
+        def published(document):
+            return mock.patch.object(dsh_transport, "published_state", lambda path=None: document)
+
+        with mock.patch.object(dsh_transport, "default_token_file", lambda: token), \
+                published({"protocol": 1, "base_url": "http://127.0.0.1:49785"}):
+            result = self.adapter.check_dependencies()
+            self.assertTrue(result["dsh_bridge_address"])
+            self.assertTrue(result["dsh_bridge_token"])
+            self.assertTrue(result["dsh_bridge_bundle"])
+        with mock.patch.object(dsh_transport, "default_token_file", lambda: token), \
+                published({"protocol": 1, "base_url": "http://example.com"}):
+            self.assertFalse(self.adapter.check_dependencies()["dsh_bridge_address"])
+        with mock.patch.object(dsh_transport, "default_token_file", lambda: token), published(None):
+            self.assertFalse(self.adapter.check_dependencies()["dsh_bridge_address"])
 
     def test_registration_exposes_dsh(self):
         self.assertIn("dsh", host_adapters.NATIVE_SOFTWARE)

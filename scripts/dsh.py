@@ -49,7 +49,7 @@ class DSHAdapter:
         self.root = Path(root) if root is not None else Path(__file__).resolve().parent.parent
 
     def _bridge(self):
-        return dsh_transport.DshTransport(self.local, self.root)
+        return dsh_transport.DshTransport(root=self.root)
 
     def _peer(self, chat_id):
         return {"device_id": self.local.get("device_id"), "software": "dsh",
@@ -182,20 +182,16 @@ class DSHAdapter:
         return {}
 
     def check_dependencies(self):
-        """Read-only local facts about the configured bridge and bundle."""
-        config = self.local.get("dsh_bridge")
-        if not isinstance(config, dict):
-            config = {}
-        url = config.get("base_url")
-        if not isinstance(url, str) or not url.strip():
-            url = self._state_url() or dsh_transport.DEFAULT_BASE
-        try:
-            dsh_transport.DshTransport._validated_base(url)
-            url_ready = True
-        except BridgeError:
-            url_ready = False
-        token_file = config.get("token_file") or str(dsh_transport.default_token_file())
-        token_ready = bool(dsh_transport._read_text(token_file))
+        """Read-only local facts about the registered bridge and bundle."""
+        state = dsh_transport.published_state()
+        url_ready = False
+        if state and state.get("protocol") == dsh_transport.PROTOCOL:
+            try:
+                dsh_transport.DshTransport._validated_base(state.get("base_url"))
+                url_ready = True
+            except BridgeError:
+                url_ready = False
+        token_ready = bool(dsh_transport._read_text(str(dsh_transport.default_token_file())))
         bundle = self.root / "dsh-bridge" / "package.json"
         try:
             manifest = json.loads(bundle.read_text(encoding="utf-8-sig"))
@@ -204,18 +200,6 @@ class DSHAdapter:
             bundle_ready = False
         return {"dsh_bridge_address": url_ready, "dsh_bridge_token": token_ready,
                 "dsh_bridge_bundle": bundle_ready}
-
-    @staticmethod
-    def _state_url():
-        state = dsh_transport._read_text(dsh_transport.default_state_file(), limit=65536)
-        if not state:
-            return None
-        try:
-            document = json.loads(state)
-        except ValueError:
-            return None
-        value = document.get("base_url") if isinstance(document, dict) else None
-        return value if isinstance(value, str) else None
 
     def _remember_path(self):
         try:

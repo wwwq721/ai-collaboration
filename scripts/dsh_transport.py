@@ -15,7 +15,6 @@ from workbuddy import BridgeError
 
 
 PROTOCOL = 1
-DEFAULT_BASE = "http://127.0.0.1:49785"
 MAX_RESPONSE = 2 * 1024 * 1024
 DEFAULT_TIMEOUT = 30.0
 
@@ -50,6 +49,20 @@ def _read_text(path, limit=8192):
         return None
 
 
+def published_state(path=None):
+    """Read the bridge's own registration; the plugin is the only address source."""
+    text = _read_text(path or default_state_file(), limit=65536)
+    if not text:
+        return None
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    return document
+
+
 def _loopback(hostname):
     if not hostname:
         return False
@@ -68,35 +81,19 @@ def _bounded_timeout(value):
 
 
 class DshTransport:
-    """One configured bridge; construction performs no I/O."""
+    """One configured bridge; construction performs no I/O beyond reading files."""
 
-    def __init__(self, local, root=None):
-        config = local.get("dsh_bridge")
-        if not isinstance(config, dict):
-            config = {}
-        self.config = config
+    def __init__(self, *, root=None, state_file=None, token_file=None, timeout=None):
         self.root = Path(root) if root is not None else None
-        self.timeout = _bounded_timeout(config.get("timeout"))
-        base = config.get("base_url")
-        if not isinstance(base, str) or not base.strip():
-            base = self._state_base() or DEFAULT_BASE
-        self.base_url = self._validated_base(base)
-        token = config.get("token")
-        if not isinstance(token, str) or not token.strip():
-            token_file = config.get("token_file") or str(default_token_file())
-            token = _read_text(token_file)
-        self._token = token.strip() if isinstance(token, str) and token.strip() else None
-
-    def _state_base(self):
-        state = _read_text(default_state_file(), limit=65536)
+        self.timeout = _bounded_timeout(DEFAULT_TIMEOUT if timeout is None else timeout)
+        state = published_state(state_file)
         if not state:
-            return None
-        try:
-            document = json.loads(state)
-        except ValueError:
-            return None
-        value = document.get("base_url") if isinstance(document, dict) else None
-        return value if isinstance(value, str) else None
+            raise BridgeError("DSH 桥尚未登记，请先在本机启用 DSH 协作桥插件，未发送")
+        if state.get("protocol") != PROTOCOL:
+            raise BridgeError("DSH 桥协议版本与本包不匹配，未发送")
+        self.base_url = self._validated_base(state.get("base_url"))
+        token = _read_text(token_file or default_token_file())
+        self._token = token if isinstance(token, str) and token.strip() else None
 
     @staticmethod
     def _validated_base(value):
