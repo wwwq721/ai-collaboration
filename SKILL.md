@@ -29,7 +29,7 @@ sh send.sh "目标对话" "正文"
 
 Minis 收件需要本机收件器在线。首次启用或收件器已停时，在包目录运行 `sh scripts/receiver.sh start`。
 
-DSH 收信需要本机的 DSH 协作桥在线：桥是随包发布的 DSH 宿主插件，只在 DSH 插件页安装一次。桥文件在包目录的 `dsh-bridge`；桥启用后自己写出地址与令牌文件，包侧不保存桥配置。首次启用后用 `python scripts/send.py --check --software dsh` 核对；桥只在已有会话上收信，不创建新会话。
+DSH 收信需要本机的 DSH 协作桥在线：桥是随包发布的 DSH 宿主插件，只在 DSH 插件页安装一次。桥文件在包目录的 `dsh-bridge`；桥启用后自己写出地址与令牌文件，包侧不保存桥配置。首次启用后用 `python scripts/send.py --check --software dsh` 核对；桥只在已有会话上收信，不创建新会话。[从零接入步骤](dsh-bridge/docs/INSTALL.md)
 
 ## 按需查阅
 

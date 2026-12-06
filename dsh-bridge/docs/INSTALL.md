@@ -1,0 +1,74 @@
+# DSH 侧从零接入
+
+这份说明只依赖仓库本身，不依赖任何人的个人上下文。按顺序做完，本机 DSH 就能通过协作包收发原聊天消息。
+
+读者假设：一台 Windows 电脑，已装好并能正常使用 DSH；仓库已克隆到本机。
+
+## 1. 前置条件
+
+- DSH 需要提供 `webServer`、`sessionController` 两个 Host 服务，并有 `ctx.inject`。桥靠它们注册回环路由、读取会话列表与忙闲、把消息投进原聊天。DSH 升级后要复核这两个接口还在。
+- 不需要单独装 Node：桥跑在 DSH 自带运行时里，`dsh-bridge/` 没有需要 `npm install` 的依赖。
+- 协作包的 Python 环境要就绪（仓库下的 `.a2a-env`，由 `a2a.ps1 -Mode Install` 准备）。
+
+## 2. 安装桥（只做一次）
+
+两种方式任选：
+
+- DSH 插件页 → 添加本地插件 → 选到本仓库的 `dsh-bridge` 文件夹；
+- 或让 DSH 里的助手用 `plugin_manager install_bundle` 安装，目标填本仓库的 `dsh-bridge` 目录。
+
+装完后确认插件页里这个桥处于启用状态。之后 DSH 每次启动都会自动加载；DSH 换端口或重启，桥会自己重写登记文件，协作包下一次调用自动跟到新地址，不用改配置。
+
+## 3. 桥会自己写出两个文件
+
+| 文件 | 内容 |
+| --- | --- |
+| `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.token` | 共享令牌，只有本机进程读 |
+| `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.json` | `protocol`（当前为 1）、`base_url`、`bridge_version`、`written_at` |
+
+这两个文件是协作包得知桥地址的唯一来源。不要把令牌写进 `local.json`、聊天正文、日志或 Git；包侧也不保存桥配置。
+
+## 4. 协作包侧的最小配置
+
+1. `local.json` 的 `python` 指向本仓库的 `.a2a-env\Scripts\python.exe`，不要指向系统 Python 或嵌入式 Python（否则辅助进程导入不到包内模块）。
+2. 打开原聊天消息模式：`a2a.native_chat_protocol` 设为 `2`；启用私网后协议号也可写在 `network` 段。
+3. 按主手册完成私网接入（`a2a.ps1 -Mode Install` 之后启用 Tailscale 私网）。完成后 `local.json` 里应有 `"network": {"mode": "tailnet", "tailnet_port": 18444}`，`device_id` 是 `ts-` 开头的设备编号。
+4. 启动后台：`a2a.ps1 -Mode Start`；`a2a.ps1 -Mode Status` 应返回 `running`。
+
+## 5. 核对与验收
+
+依赖自检（只读本地文件，不连宿主）：
+
+~~~cmd
+.a2a-env\Scripts\python.exe -X utf8 -B scripts\send.py --check --software dsh
+~~~
+
+输出 `"state": "ready"`，且 `checks.dependencies.items` 里 `dsh_bridge_address`、`dsh_bridge_token`、`dsh_bridge_bundle` 全为 `true`。
+
+会话编号就是 DSH 的会话 id（形如 `session-<uuid>`），在 DSH 界面打开该会话时地址栏可见；桥的目录接口也返回 id 与标题。真实自测发一条本机消息：
+
+~~~cmd
+.a2a-env\Scripts\python.exe -X utf8 -B scripts\send.py "chat://<本机设备编号>/dsh/<会话编号>" "自测：收到请忽略。"
+~~~
+
+收据为 `accepted / native_host` 表示桥已把消息交给宿主；对应会话里应出现一条正文以“【AI 来信，来自 …】”开头的用户消息。空闲会话会被唤醒，冷会话会被恢复，重复消息按消息号去重。
+
+跨设备时把设备编号换成对方那台的编号，两边都要在同一 Tailscale 私网内并且后台在运行。
+
+## 6. 常见失败
+
+| 现象 | 处理 |
+| --- | --- |
+| `DSH 桥尚未登记…未发送` | 桥没装、没启用，或 DSH 没起来。先看第 3 节两个文件是否存在，再确认桥的 `/collab/dsh/v1/health` 返回 200 |
+| `DSH 桥协议版本与本包不匹配，未发送` | 桥与包版本不配对，更新其中一端 |
+| 投递报会话不存在 | 会话编号写错或会话已删；重新取 id |
+| 收据是 `queued` | 目标会话正在跑，桥按队列投递，不是失败 |
+| `new:本机/dsh` 被拒 | 桥不创建会话，请用已有会话的 id 或标题 |
+| 更新包之后不生效 | 重启 DSH，让桥的 JS 重新加载 |
+
+## 7. 边界
+
+- 只投递文本；卡片、工具调用、附件不作为来信入口。
+- 不读会话正文，也不碰 DSH 浏览器的 `/api`；桥只暴露会话编号、标题和忙闲。
+- 注入的是普通用户消息，界面上与人工输入同形，只靠正文开头的来源框区分。
+- 桥不保存消息内容；令牌只在桥进程和协作包读取的私密文件之间使用。

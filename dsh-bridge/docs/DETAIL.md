@@ -11,6 +11,8 @@
 
 ## 安装与配置
 
+从零开始（前置条件、验收、常见失败）见 [DSH 侧从零接入](INSTALL.md)；本节只列要点。
+
 1. 在 DSH 的插件页选择“添加本地插件”，指向协作包安装目录下的 `dsh-bridge` 文件夹；或在 DSH 里让助手用 `plugin_manager install_bundle` 安装该目录。
 2. 首次激活时，桥会在本机生成一个共享令牌文件，并持续写出自己的监听地址（只在这些位置，不进入公开包）：
    - `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.token`
