@@ -34,6 +34,8 @@ $pkg = '{{package_root}}'
 
 ## 发信
 
+先复用本机已有的、能向目标原聊天送信并唤醒对方的入口；DSH 侧没有第二条原生入口，目标在别的软件或别的设备时用本包这套命令。使用时只填目标对话和正文；希望对方回信，就在正文里说明要什么。
+
 ~~~powershell
 & "$pkg\.a2a-env\Scripts\python.exe" -X utf8 -B "$pkg\scripts\send.py" "chat://ts-xxxx/codex/<会话编号>" "<正文>" --debug --wait-idle 60
 ~~~
@@ -52,7 +54,7 @@ $pkg = '{{package_root}}'
 | --- | --- | --- |
 | `accepted` | 已进入对方原聊天，`stage: native_host` 表示对方宿主接纳 | 完成 |
 | `queued` | 对方在忙，消息排在队列里 | 稍后再查 |
-| `waiting` / `relay` | 还在路上 | 过一会儿再查 |
+| `waiting` / `relay` | 还在路上；目标会话正在跑时消息已排队，队列在它空闲后继续 | 过一会儿再查，别重发 |
 | `not_sent` | 没有发出去 | 核对目标后重发 |
 | `uncertain` | 结果不明 | 先看对方聊天，别盲目重发 |
 
