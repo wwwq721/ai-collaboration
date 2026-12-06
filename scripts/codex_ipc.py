@@ -10,6 +10,8 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 import copy
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass, field
 import json
 import os
@@ -75,6 +77,16 @@ class CodexDesktopContext:
             return None
 
 
+def _desktop_pipe_missing(pipe):
+    if os.name != "nt" or not DESKTOP_PIPE.fullmatch(pipe):
+        return False
+    wait_for_pipe = ctypes.WinDLL("kernel32", use_last_error=True).WaitNamedPipeW
+    wait_for_pipe.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
+    wait_for_pipe.restype = wintypes.BOOL
+    # ERROR_FILE_NOT_FOUND proves the endpoint is gone. A busy pipe can still be valid.
+    return not wait_for_pipe(pipe, 1) and ctypes.get_last_error() == 2
+
+
 class CodexAppServer:
     """One local stdio client, owned by the collaboration background process."""
 
@@ -83,14 +95,20 @@ class CodexAppServer:
         self.pending = {}
         self.sequence = 0
         self.launch = asyncio.Lock()
-        self.desktop_context = None
+        self._desktop_context = None
+
+    @property
+    def desktop_context(self):
+        if self._desktop_context is not None and _desktop_pipe_missing(self._desktop_context.pipe):
+            self._desktop_context = None
+        return self._desktop_context
 
     async def attach_desktop(self, context):
         if context == self.desktop_context:
             return True
         if not await asyncio.to_thread(verify_desktop_connection, context):
             return False
-        self.desktop_context = context
+        self._desktop_context = context
         return True
 
     async def ready(self, executable):
@@ -307,7 +325,7 @@ def open_app_tools(context=None):
         real_caller = str(uuid.UUID(caller)) == caller
     except ValueError:
         real_caller = False
-    if os.name != "nt" or not real_caller or not pipe:
+    if os.name != "nt" or not real_caller or not pipe or _desktop_pipe_missing(pipe):
         yield None
         return
     try:

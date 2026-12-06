@@ -606,10 +606,11 @@ class NativeAdapter:
             result = await asyncio.to_thread(
                 _codex_app_tools, self.local, peer, "send", text, message_id, permit,
             )
-            if result is None and server.desktop_context is not None:
+            desktop_context = server.desktop_context if result is None else None
+            if desktop_context is not None:
                 result = await asyncio.to_thread(
                     _codex_app_tools, self.local, peer, "send", text, message_id, permit,
-                    desktop_context=server.desktop_context,
+                    desktop_context=desktop_context,
                 )
             if result is not None:
                 return result
