@@ -297,7 +297,7 @@ class A2ATests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
 
     async def test_outgoing_pending_task_blocks_duplicate_then_status_reads_reply(self):
-        async with self.app_context() as app, self.exchange_transport(app):
+        async with self.app_context() as app, self.client(app) as sdk, self.exchange_transport(app):
             first = await a2a_client.exchange(self.outgoing_request())
             self.assertEqual(first["state"], "accepted")
             again = await a2a_client.exchange(self.outgoing_request())
@@ -305,7 +305,7 @@ class A2ATests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.calls), 1)
             address = Mailbox(self.root).row(first["task_id"])["address"]
             Mailbox(self.root).submit(address, "later", {"alias": "Codex", "conversation_id": "cx"})
-            await asyncio.sleep(.4)
+            await self.terminal(sdk, first["task_id"])
             status = await a2a_client.exchange(self.outgoing_request(mode="status"))
             self.assertEqual(status["state"], "completed")
             self.assertEqual(status["reply"], "later")

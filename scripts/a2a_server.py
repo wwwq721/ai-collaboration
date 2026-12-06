@@ -1027,6 +1027,20 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                         device_pairing_ready=native_protocol and not tailnet, tailnet=bool(tailnet))
         return JSONResponse(info)
 
+    async def attach_codex_desktop(request):
+        if (request.scope.get("bridge_principal") != "local"
+                or not BearerAccess.direct_loopback(request.scope, dict(request.scope["headers"]))):
+            return JSONResponse({"error": "local_connection_required"}, 403)
+        from codex_ipc import CodexDesktopContext
+
+        try:
+            context = CodexDesktopContext.parse(await request.json())
+        except ValueError:
+            return JSONResponse({"error": "invalid_desktop_connection"}, 400)
+        if not await codex_server.attach_desktop(context):
+            return JSONResponse({"error": "desktop_connection_unavailable"}, 409)
+        return JSONResponse({"attached": True}, headers={"Cache-Control": "no-store"})
+
     async def tailnet_peers(request):
         caller = request.scope.get("tailnet_device")
         if not tailnet or not caller:
@@ -1176,6 +1190,9 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         return JSONResponse({"state": "accepted", "to": address})
 
     routes.append(Route("/health", health))
+    if codex_server is not None:
+        from codex_ipc import DESKTOP_ATTACH_PATH
+        routes.append(Route(DESKTOP_ATTACH_PATH, attach_codex_desktop, methods=["POST"]))
     if tailnet:
         from tailnet import PEERS_PATH
         routes.append(Route(PEERS_PATH, tailnet_peers))

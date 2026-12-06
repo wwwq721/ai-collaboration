@@ -282,7 +282,7 @@ def _canonical_uuid(value):
         return False
 
 
-def _codex_app_tools(local, peer, mode, text, message_id, permit):
+def _codex_app_tools(local, peer, mode, text, message_id, permit, *, desktop_context=None):
     from codex_ipc import open_app_tools
     from delivery_ticket import consume_local
     from message_delivery import encode_payload
@@ -290,7 +290,7 @@ def _codex_app_tools(local, peer, mode, text, message_id, permit):
     chat_id = peer["conversation_id"]
     if not _canonical_uuid(chat_id):
         return None
-    with open_app_tools() as client:
+    with open_app_tools(desktop_context) as client:
         if client is None:
             return None
         try:
@@ -317,6 +317,22 @@ def _codex_app_tools(local, peer, mode, text, message_id, permit):
             raise BridgeError("Codex 直达回执未确认，请先核对", "uncertain") from error
         return {"state": "accepted", "route": "codex-app-tools",
                 "receipt": {"state": "accepted", "stage": "native_host"}}
+
+
+def _attach_codex_desktop(local, caller=None):
+    from codex_ipc import CodexDesktopContext, DESKTOP_ATTACH_PATH
+    from collaboration_client import local_request
+
+    context = CodexDesktopContext.current(os.environ)
+    token = local.get("a2a", {}).get("tokens", {}).get("local")
+    if (context is None or not isinstance(token, str) or not token or not native_v2(local)
+            or local.get("platform") == "minis" or caller is not None and context.caller != caller):
+        return False
+    try:
+        result = local_request(local, DESKTOP_ATTACH_PATH, {"caller": context.caller, "pipe": context.pipe}, token)
+        return result.get("attached") is True
+    except BridgeError:
+        return False
 
 
 def codex_invoke(local, peer, mode, text, message_id, source, wait_idle, permit=None, *, root=ROOT,
@@ -563,6 +579,10 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
     if strict_context and not message_enabled(local):
         raise BridgeError("宿主消息入口需要已启用消息模式，未转为旧版直发")
     mode = request.get("mode", "send")
+    if mode == "attach-codex":
+        if strict_context or any(request.get(key) for key in ("as", "to", "text")):
+            raise BridgeError("连接 Codex 桌面时使用当前宿主，不能指定聊天或正文")
+        return {"state": "ready" if _attach_codex_desktop(local) else "not_ready"}
     lookup_id = request.get("lookup_id")
     if lookup_id is not None:
         if (mode != "status" or not message_enabled(local) or not isinstance(lookup_id, str)
@@ -590,6 +610,8 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
             bound_sender = sender_at(local, registered, environ=context_environ, strict=True, root=root)
         else:
             bound_sender = sender_at(local, peers, explicit=request.get("as"), root=root)
+        if mode == "send" and bound_sender["software"] == "codex":
+            _attach_codex_desktop(local, bound_sender["conversation_id"])
         return bound_sender
 
     if mode == "check":
@@ -799,6 +821,7 @@ def main():
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--message-id", help="查询本原聊天此前发出的一条消息")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--attach-codex", action="store_true", help="将当前 Codex 桌面的本机收件入口交给协作后台")
     parser.add_argument("--software", help="仅选择 --check 的本机软件依赖范围，不改变发件身份")
     parser.add_argument("--file", metavar="PATH",
                         help="跨设备读取发件端的 UTF-8 正文文件。用 - 从输入管道读。同机可在正文中告知文件路径")
@@ -811,7 +834,11 @@ def main():
     try:
         if args.stdin and args.file is not None:
             raise SendInputError("--stdin 和 --file 只能使用其中一个")
-        if args.stdin:
+        if args.attach_codex:
+            if args.stdin or args.file is not None or args.to is not None or args.text is not None or args.sender:
+                parser.error("--attach-codex 不接收聊天、正文、文件或来源参数")
+            request = {"mode": "attach-codex"}
+        elif args.stdin:
             request = json.load(sys.stdin)
             if not isinstance(request, dict):
                 raise BridgeError("请求应为对象")
@@ -829,7 +856,7 @@ def main():
                        **({"software": args.software} if args.software else {})}
         result = run(request)
         print(json.dumps(result, ensure_ascii=ascii_only), flush=True)
-        return 2 if request.get("mode") == "check" and result.get("state") == "not_ready" else 0
+        return 2 if request.get("mode") in {"check", "attach-codex"} and result.get("state") == "not_ready" else 0
     except BridgeError as error:
         if isinstance(error, TargetChoice):
             print(json.dumps({"state": "not_sent", "to": request.get("to", ""),

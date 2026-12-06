@@ -161,6 +161,32 @@ class TailnetRouting(unittest.TestCase):
 
 
 class TailnetGateway(unittest.IsolatedAsyncioTestCase):
+    async def test_codex_desktop_registration_requires_local_service_credential(self):
+        from codex_ipc import DESKTOP_ATTACH_PATH
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            local = settings()
+            local["a2a"]["tokens"] = {"local": "l" * 32}
+            write_config(root, local)
+            with patch("tailnet.Authority", side_effect=fake_authority):
+                app = create_app(root, "desktop-binding-fixture")
+            payload = {"caller": str(uuid.uuid4()), "pipe": r"\\.\pipe\codex-app-tools-fixture"}
+            headers = {"Authorization": "Bearer " + "l" * 32}
+            transport = httpx.ASGITransport(app, client=ADDRESS)
+            with patch("codex_ipc.verify_desktop_connection", return_value=True) as verify:
+                async with httpx.AsyncClient(transport=transport, base_url=BASE) as phone:
+                    self.assertEqual((await phone.post(DESKTOP_ATTACH_PATH, json=payload)).status_code, 401)
+                    self.assertEqual((await phone.post(DESKTOP_ATTACH_PATH, headers=headers, json=payload)).status_code, 401)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8788") as desktop:
+                    invalid = await desktop.post(DESKTOP_ATTACH_PATH, headers=headers,
+                                                 json={**payload, "pipe": r"\\remote\pipe\codex-app-tools-fixture"})
+                    self.assertEqual(invalid.status_code, 400)
+                    verify.assert_not_called()
+                    attached = await desktop.post(DESKTOP_ATTACH_PATH, headers=headers, json=payload)
+                    self.assertEqual(attached.json(), {"attached": True})
+                    verify.assert_called_once()
+
     async def test_matching_node_can_query_and_cannot_claim_another_device(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

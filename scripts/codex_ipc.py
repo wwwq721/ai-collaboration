@@ -10,10 +10,12 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 import copy
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import struct
 import subprocess
 import sys
@@ -30,6 +32,8 @@ except ImportError:
     win32con = win32file = win32pipe = pywintypes = None
 
 PIPE = r"\\.\pipe\codex-ipc"
+DESKTOP_ATTACH_PATH = "/collaboration/codex/attach"
+DESKTOP_PIPE = re.compile(r"\\\\\.\\pipe\\codex-app-tools[-_.][A-Za-z0-9_.-]{1,160}", re.IGNORECASE)
 MAX_FRAME = 64 * 1024 * 1024
 # Both verified desktop streams retain the revisioned snapshot/patch envelope
 # and canonical turn history used below. Do not guess compatibility for a new
@@ -45,6 +49,32 @@ class NotSentError(RuntimeError):
         self.retryable = retryable
 
 
+@dataclass(frozen=True)
+class CodexDesktopContext:
+    caller: str
+    pipe: str = field(repr=False)
+
+    @classmethod
+    def parse(cls, payload):
+        if not isinstance(payload, dict) or set(payload) != {"caller", "pipe"}:
+            raise ValueError("Invalid Codex desktop connection")
+        caller, pipe = payload["caller"], payload["pipe"]
+        if (not isinstance(caller, str) or str(uuid.UUID(caller)) != caller
+                or not isinstance(pipe, str) or not DESKTOP_PIPE.fullmatch(pipe)):
+            raise ValueError("Invalid Codex desktop connection")
+        return cls(caller, pipe)
+
+    @classmethod
+    def current(cls, environ):
+        if os.name != "nt" or "CODEX_APP_TOOLS_TOKEN" in environ:
+            return None
+        try:
+            return cls.parse({"caller": environ.get("CODEX_THREAD_ID"),
+                              "pipe": environ.get("CODEX_APP_TOOLS_PIPE_PATH")})
+        except ValueError:
+            return None
+
+
 class CodexAppServer:
     """One local stdio client, owned by the collaboration background process."""
 
@@ -53,6 +83,15 @@ class CodexAppServer:
         self.pending = {}
         self.sequence = 0
         self.launch = asyncio.Lock()
+        self.desktop_context = None
+
+    async def attach_desktop(self, context):
+        if context == self.desktop_context:
+            return True
+        if not await asyncio.to_thread(verify_desktop_connection, context):
+            return False
+        self.desktop_context = context
+        return True
 
     async def ready(self, executable):
         async with self.launch:
@@ -261,13 +300,14 @@ class CodexAppTools:
 
 
 @contextmanager
-def open_app_tools():
-    caller = os.environ.get("CODEX_THREAD_ID", "")
+def open_app_tools(context=None):
+    caller = context.caller if context else os.environ.get("CODEX_THREAD_ID", "")
+    pipe = context.pipe if context else os.environ.get("CODEX_APP_TOOLS_PIPE_PATH", "")
     try:
         real_caller = str(uuid.UUID(caller)) == caller
     except ValueError:
         real_caller = False
-    if os.name != "nt" or not real_caller or not os.environ.get("CODEX_APP_TOOLS_PIPE_PATH"):
+    if os.name != "nt" or not real_caller or not pipe:
         yield None
         return
     try:
@@ -282,6 +322,10 @@ def open_app_tools():
         if not (plugin / launcher).is_file() or not (plugin / "server.mjs").is_file():
             raise OSError("Codex 内置工具未就绪")
         environment = dict(os.environ, CODEX_APP_TOOLS_DEFERRED="1")
+        if context is not None:
+            # Use the registered same-user named pipe without forwarding tool credentials.
+            environment = {key: value for key, value in environment.items() if not key.startswith("CODEX_APP_TOOLS_")}
+            environment.update(CODEX_THREAD_ID=caller, CODEX_APP_TOOLS_PIPE_PATH=pipe, CODEX_APP_TOOLS_DEFERRED="1")
         cmd = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/cmd.exe"
         process = subprocess.Popen(
             [str(cmd), "/d", "/s", "/c", "call", str(launcher), "server.mjs"],
@@ -302,6 +346,14 @@ def open_app_tools():
             yield client
     finally:
         client.close()
+
+
+def verify_desktop_connection(context):
+    try:
+        with open_app_tools(context) as client:
+            return client is not None and client.chat_state(context.caller) in {"active", "idle"}
+    except (OSError, RuntimeError):
+        return False
 
 
 def encode(obj):

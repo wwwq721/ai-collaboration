@@ -600,14 +600,19 @@ class NativeAdapter:
         except (ValueError, TypeError) as error:
             raise BridgeError("Codex 直达需要三字段协作来信") from error
 
+        server = self.codex_server
         allow_busy = permit.get("allow_busy") is True and not wait_idle
         if not creating and allow_busy:
             result = await asyncio.to_thread(
                 _codex_app_tools, self.local, peer, "send", text, message_id, permit,
             )
+            if result is None and server.desktop_context is not None:
+                result = await asyncio.to_thread(
+                    _codex_app_tools, self.local, peer, "send", text, message_id, permit,
+                    desktop_context=server.desktop_context,
+                )
             if result is not None:
                 return result
-        server = self.codex_server
         executable = self._codex_executable()
         loaded_id = None
         try:

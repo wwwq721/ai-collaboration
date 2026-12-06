@@ -434,7 +434,7 @@ class CodexBackgroundDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.body = json.dumps({"message": "probe", "source": "minis",
                                 "source_conversation": "chat://phone/minis/test"})
         self.permit = {"ticket": "fixture", "task_id": self.message_id, "action": "task", "allow_busy": True}
-        self.server = SimpleNamespace(ready=mock.AsyncMock(), request=mock.AsyncMock())
+        self.server = SimpleNamespace(ready=mock.AsyncMock(), request=mock.AsyncMock(), desktop_context=None)
         self.adapter = hosts.get_adapter({"device_id": "pc", "a2a": {"native_chat_protocol": 2}},
                                          "codex", {}, codex_server=self.server)
         for patcher in (mock.patch.object(self.adapter, "_codex_executable", return_value="fixture-codex"),
@@ -478,6 +478,19 @@ class CodexBackgroundDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["receipt"], receipt)
         self.server.ready.assert_not_awaited()
         self.claim.assert_not_called()
+
+    async def test_detached_background_reuses_registered_desktop_for_busy_delivery(self):
+        from codex_ipc import CodexDesktopContext
+
+        context = CodexDesktopContext(str(uuid.uuid4()), r"\\.\pipe\codex-app-tools-fixture")
+        self.server.desktop_context = context
+        receipt = {"state": "accepted", "stage": "native_host"}
+        with mock.patch("send._codex_app_tools", side_effect=[None, {"receipt": receipt}]) as deliver:
+            result = await self.adapter.deliver(self.chat, self.body, self.message_id, wait_idle=0, permit=self.permit)
+        self.assertEqual(result["receipt"], receipt)
+        self.assertEqual(deliver.call_args.kwargs, {"desktop_context": context})
+        self.assertEqual(deliver.call_args.args[1]["conversation_id"], self.chat)
+        self.server.ready.assert_not_awaited()
 
     async def test_explicit_wait_checks_idle_before_submitting(self):
         self.server.request.side_effect = [self.thread("active"), self.thread("idle"),
