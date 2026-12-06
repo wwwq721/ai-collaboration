@@ -711,28 +711,14 @@ class DirectDeliveryTests(unittest.TestCase):
             self.assertEqual(claimed.rowcount, 1)
         return {"task_id": self.task_id, "action": "task", "allow_busy": True}
 
-    def test_old_notice_remains_readable_only_by_its_chat_until_expiry(self):
-        import send
-        from a2a_state import read_codex_input
-        from workbuddy import BridgeError
-
+    def test_retired_notice_body_is_cleared_at_expiry(self):
         self.claim_once()
         with self.mailbox.connect() as db:
             db.execute("UPDATE replies SET codex_input=?, codex_input_expires=created+60 WHERE task_id=?",
                        (self.body, self.task_id))
         self.mailbox.record_delivery(self.task_id, {"state": "queued", "stage": "host_queue"})
-        self.assertEqual(read_codex_input(self.root, self.chat_id, self.task_id), self.payload)
-        with self.assertRaises(BridgeError):
-            read_codex_input(self.root, str(uuid.uuid4()), self.task_id)
-        with mock.patch.object(send, "ROOT", self.root), \
-             mock.patch.dict(os.environ, {"CODEX_THREAD_ID": self.chat_id}), \
-             mock.patch.object(sys, "argv", ["send.py", "--receive", self.task_id]), \
-             mock.patch("sys.stdout", new_callable=io.StringIO) as output:
-            self.assertEqual(send.main(), 0)
-            self.assertEqual(json.loads(output.getvalue()), self.payload)
         self.mailbox.cleanup(now=self.mailbox.row(self.task_id)["codex_input_expires"] + 1)
-        with self.assertRaises(BridgeError):
-            read_codex_input(self.root, self.chat_id, self.task_id)
+        self.assertIsNone(self.mailbox.row(self.task_id)["codex_input"])
 
     def test_no_direct_host_fails_before_submission_without_queuing(self):
         from workbuddy import BridgeError

@@ -365,6 +365,9 @@ class Receiver:
             parameters["native_chat_protocol"] = 2
             parameters["wait_delivery"] = 1
             parameters["status_query"] = 1
+        if self.tailnet:
+            from host_adapters import local_software_names
+            parameters["software"] = json.dumps(local_software_names(self.local, self.root), separators=(",", ":"))
         return self._request("GET", "/next?" + urlencode(parameters), timeout=wait + 10)
 
     def _receipt(self, delivery_id):

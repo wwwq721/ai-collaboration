@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from contextlib import AsyncExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ from a2a_server import create_app
 from chat_address import ORIGIN_HEADER, to_address
 from device_receiver import Receiver
 from managed_setup import enable_tailnet
-from send import BridgeError, resolve_target
+from send import BridgeError, resolve_target, run
 from tailnet import Authority, PEERS_PATH
 from tailnet_client import backend_for, discover, resolve_device
 
@@ -80,7 +81,16 @@ class TailnetIdentity(unittest.TestCase):
             local = settings()
             local["device_id"], local["network"] = "known-computer", {}
             local["a2a"]["port"] = 49185
+            local["a2a"].update(tokens={"local": "l" * 32, "legacy": "x" * 32},
+                                device_tokens={"old-phone": "d" * 32}, chat_tokens={"old": "c" * 32},
+                                public_base_url="https://old.demo.ts.net")
             write_config(root, local)
+            book = {"version": 1, "peers": {
+                "old": {"device_id": "old-phone", "software": "minis", "conversation_id": "fixture"},
+                "loopback": {"device_id": "known-computer", "software": "a2a", "url": "http://127.0.0.1:8788/agents/old"},
+                "external": {"device_id": "service", "software": "a2a", "url": "https://example.test/agent"},
+            }}
+            (root / "peers.json").write_text(json.dumps(book), encoding="utf8")
             with patch("tailnet.read_status", side_effect=state):
                 result = enable_tailnet(root)
                 again = enable_tailnet(root)
@@ -90,6 +100,10 @@ class TailnetIdentity(unittest.TestCase):
             self.assertEqual(stored["device_id"], "ts-nDesk")
             self.assertEqual(stored["tailnet_alias"], "known-computer")
             self.assertEqual(stored["network"], {"mode": "tailnet", "tailnet_port": 18444})
+            self.assertEqual(stored["a2a"]["tokens"], {"local": "l" * 32})
+            self.assertTrue({"device_tokens", "chat_tokens", "public_base_url"}.isdisjoint(stored["a2a"]))
+            self.assertEqual(json.loads((root / "peers.json").read_text(encoding="utf8"))["peers"],
+                             {"external": book["peers"]["external"]})
 
 
 class TailnetRouting(unittest.TestCase):
@@ -111,19 +125,40 @@ class TailnetRouting(unittest.TestCase):
         self.assertEqual(target["device_id"], "ts-nBackup")
         self.assertEqual(target["conversation_id"], "existing")
 
+    def test_list_reads_remote_software_without_registering_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_config(root, settings())
+            backend = {"device_id": "ts-nOther", "caller": "ts-nDesk", "name": "other.demo.ts.net", "alias": "laptop",
+                       "receivers": {"ts-nPhone": "phone.demo.ts.net"},
+                       "software": {"ts-nOther": ["dsh"], "ts-nPhone": ["minis"]}}
+            with patch("tailnet_client.discover", return_value=[backend]), \
+                    patch("host_adapters.local_software_names", return_value=["codex"]):
+                result = run({"mode": "list"}, root)
+            self.assertEqual(result["peers"], [])
+            self.assertEqual({entry["device"]: entry["software"] for entry in result["devices"]},
+                             {"ts-nDesk": ["codex"], "ts-nOther": ["dsh"], "ts-nPhone": ["minis"]})
+            self.assertEqual((root / "peers.json").read_text(encoding="utf8"), '{"version":1,"peers":{}}')
+
 
 class TailnetGateway(unittest.IsolatedAsyncioTestCase):
     async def test_matching_node_can_query_and_cannot_claim_another_device(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            write_config(root, settings())
+            local = settings()
+            local["a2a"].update(tokens={"local": "l" * 32, "legacy": "x" * 32},
+                                device_tokens={"old-phone": "d" * 32}, chat_tokens={"old": "c" * 32})
+            write_config(root, local)
             with patch("tailnet.Authority", side_effect=fake_authority):
                 app = create_app(root, "tailnet-fixture", deliver=None)
-            async with app.app.router.lifespan_context(app.app):
+            async with AsyncExitStack() as stack:
+                stack.enter_context(patch("host_adapters.local_software_names", return_value=["codex"]))
+                await stack.enter_async_context(app.app.router.lifespan_context(app.app))
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app, client=ADDRESS), base_url=BASE) as client:
                     hello = await client.get(PEERS_PATH)
                     self.assertEqual(hello.status_code, 200)
                     self.assertEqual(hello.json()["caller_device_id"], "ts-nPhone")
+                    self.assertEqual(hello.json()["software"], {"ts-nDesk": ["codex"]})
                     impersonation = {ORIGIN_HEADER: to_address(ref("ts-nOther", "minis", "fake"))}
                     denied = await client.post("/collaboration/chats/find", headers=impersonation, json={})
                     self.assertEqual(denied.status_code, 403)
@@ -131,14 +166,31 @@ class TailnetGateway(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(denied.status_code, 403)
                     old = await client.get("/devices/ts-nPhone/next?wait=0&policy=2")
                     self.assertEqual(old.status_code, 409)
-                    ok = await client.get("/devices/ts-nPhone/next?wait=0&policy=2&native_chat_protocol=2")
+                    query = {"wait": 0, "policy": 2, "native_chat_protocol": 2, "software": '["minis","minis"]'}
+                    ok = await client.get("/devices/ts-nPhone/next", params=query)
                     self.assertEqual(ok.status_code, 200)
                     hello = await client.get(PEERS_PATH)
                     self.assertEqual(hello.json()["receivers"], {"ts-nPhone": "phone.demo.ts.net"})
+                    self.assertEqual(hello.json()["software"], {"ts-nDesk": ["codex"], "ts-nPhone": ["minis"]})
+                    invalid = await client.get("/devices/ts-nPhone/next", params={**query, "software": '["a2a"]'})
+                    self.assertEqual(invalid.status_code, 400)
+                    remote_local_token = await client.get("/collaboration/interfaces", headers={"Authorization": "Bearer " + "l" * 32})
+                    self.assertEqual(remote_local_token.status_code, 401)
                 plain = httpx.ASGITransport(app, client=("127.0.0.1", ADDRESS[1] + 1))
                 async with httpx.AsyncClient(transport=plain, base_url=BASE) as client:
                     denied = await client.get(PEERS_PATH, headers={"X-Forwarded-For": "100.64.0.50"})
                     self.assertEqual(denied.status_code, 401)
+                async with httpx.AsyncClient(transport=plain, base_url="http://127.0.0.1:8788") as client:
+                    headers = {"Authorization": "Bearer " + "d" * 32}
+                    denied = await client.get("/devices/old-phone/next", params=query, headers=headers)
+                    self.assertEqual(denied.status_code, 401)
+                    headers = {"Authorization": "Bearer " + "l" * 32}
+                    health = await client.get("/health", headers=headers)
+                    self.assertEqual(health.json()["agents"], ["/native/v2"])
+                    self.assertFalse(health.json()["device_pairing_ready"])
+                    origin = to_address(ref("ts-nDesk", "codex", "source"))
+                    legacy = await client.post("/collaboration/reply", headers={**headers, ORIGIN_HEADER: origin})
+                    self.assertEqual(legacy.status_code, 404)
 
 
 class TailnetDelivery(unittest.TestCase):

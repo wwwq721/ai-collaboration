@@ -223,7 +223,10 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
     os.environ["WORKBUDDY_CONFIG_DIR"] = config_dir
     sys.path.insert(0, str(library))
     ipc = importlib.import_module("workbuddy_ipc")
-    routes = _host_routes(ipc, _host_device_id(config_dir))
+    try:
+        routes = _host_routes(ipc, _host_device_id(config_dir))
+    except getattr(ipc, "NotWorkBuddyEnv", ()) as error:
+        raise BridgeError("WorkBuddy 本机连接未就绪，请核对软件是否正在运行") from error
     request = {
         "sdkFile": str(sdk_file),
         "conversationId": peer.get("conversation_id"),

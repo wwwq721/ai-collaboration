@@ -132,6 +132,8 @@ def issue(root, output, *, ready=require_ready_center):
             raise PairingError("本机配置文件为链接，请核对实际安装目录")
         old = path.read_bytes()
         document = _load(path)
+        if document.get("network", {}).get("mode") == "tailnet":
+            raise PairingError("私网接入使用 Tailscale 设备身份，旧版配对入口已停用")
         config = document.get("a2a")
         if not isinstance(config, dict) or config.get("native_chat_protocol") != 2:
             raise PairingError("配对需要已启用新版协议的电脑协作后台")

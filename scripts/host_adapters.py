@@ -77,6 +77,20 @@ class NativeAdapter:
         self.root = Path(root) if root is not None else ROOT
         self.codex_server = codex_server
 
+    def is_installed(self):
+        """Check local entry points without starting a host or opening a chat."""
+        if self.software == "minis":
+            return all(shutil.which(name) for name in ("minis-sessions-cli", "minis-scheduled"))
+        if self.software == "codex":
+            executable = self._codex_executable()
+            return bool(executable and Path(executable).is_file())
+        from workbuddy import install_root
+        config = self.local.get("workbuddy_config")
+        if not self.local.get("workbuddy_install") or not isinstance(config, str) or not Path(config).is_dir():
+            return False
+        resources = install_root(self.local) / "resources/app.asar.unpacked/resources"
+        return (resources / "extensions/edge-sync/server/index.cjs").is_file()
+
     def _remember_path(self, purpose, path, evidence):
         try:
             from host_registry import record_software_path
@@ -699,6 +713,26 @@ def get_adapter(local, software, peers=None, root=None, *, codex_server=None):
            ("capabilities", "current_chat", "find_chats", "verify_target", "deliver")):
         raise BridgeError("可信原生适配器缺少必需的原聊天接口")
     return adapter
+
+
+def local_software_names(local, root):
+    """Advertise installed software on this device, independent of the address book."""
+    from host_registry import software_paths
+    records = software_paths(root)
+    installed = []
+    for software in sorted(NATIVE_SOFTWARE):
+        try:
+            adapter = get_adapter(local, software, root=root)
+            probe = getattr(adapter, "is_installed", None)
+            if callable(probe):
+                available = probe() is True
+            else:
+                available = any(Path(record["path"]).exists() for record in records.get(software, {}).values())
+            if available:
+                installed.append(software)
+        except (BridgeError, KeyError, OSError, TypeError, ValueError):
+            continue
+    return installed
 
 
 async def observe_adapter(adapter, chat_id, tracking):

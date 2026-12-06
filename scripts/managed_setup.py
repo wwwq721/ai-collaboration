@@ -222,6 +222,7 @@ def inspect(root):
             "message_delivery": local.get("a2a", {}).get("message_delivery") is True
                                 or local.get("network", {}).get("message_delivery") is True or native,
             "native_chat_protocol": 2 if native else 1,
+            "network_mode": "tailnet" if local.get("network", {}).get("mode") == "tailnet" else "legacy",
             "per_chat_registration_required": not native}
 
 
@@ -329,12 +330,14 @@ def enable_native(root):
 def enable_tailnet(root, port=None):
     """Adopt the local Tailscale device while the previous service is stopped."""
     from copy import deepcopy
+    from access_policy import tailnet_external_peer
     from tailnet import DEFAULT_PORT, enabled, port_for, read_status, status_nodes
 
     root = Path(root).resolve()
     with _lock(root):
-        root, previous, _, _ = _configs(root)
+        root, previous, book, _ = _configs(root)
         local = deepcopy(previous)
+        old_id = local["device_id"]
         current_port = port_for(previous) if enabled(previous) else DEFAULT_PORT
         network = {"mode": "tailnet", "tailnet_port": current_port if port is None else port}
         local["network"] = network
@@ -342,21 +345,28 @@ def enable_tailnet(root, port=None):
         if local.get("platform") == "minis":
             from tailnet_client import prepare as discover_backend
             network["native_chat_protocol"] = 2
-            old_id = local["device_id"]
             discover_backend(local)
             local.pop("_tailnet_backends", None)
         else:
-            old_id = local["device_id"]
             node, _ = status_nodes(read_status())
             local["device_id"] = node.device
             config = local.setdefault("a2a", {})
             config["native_chat_protocol"] = 2
-            tokens = config.setdefault("tokens", {})
-            if not isinstance(tokens.get("local"), str) or len(tokens["local"]) < 32:
-                tokens["local"] = secrets.token_urlsafe(32)
+            token = config.get("tokens", {}).get("local")
+            if not isinstance(token, str) or len(token) < 32:
+                token = secrets.token_urlsafe(32)
+            config["tokens"] = {"local": token}
+            for field in ("device_tokens", "chat_tokens", "public_base_url"):
+                config.pop(field, None)
         if old_id != local["device_id"]:
             local.setdefault("tailnet_alias", old_id)
-        if local == previous:
+        peers = {alias: peer for alias, peer in book["peers"].items() if tailnet_external_peer(peer)}
+        changes = {}
+        if local != previous:
+            changes[root / "local.json"] = local
+        if peers != book["peers"]:
+            changes[root / "peers.json"] = {**book, "peers": peers}
+        if not changes:
             return {"enabled": True, "changed": False, "restart_required": False}
         if local.get("platform") != "minis":
             _recorded_service_stopped(root)
@@ -369,7 +379,7 @@ def enable_tailnet(root, port=None):
             in_flight = _counts(root)
             if in_flight["unavailable"] or in_flight["active"]:
                 raise SetupError("尚有待确认任务或状态不可核查，未切换私网接入")
-            backup = _transaction(root, {root / "local.json": local})
+            backup = _transaction(root, changes)
         return {"enabled": True, "changed": True, "restart_required": True, "backup": backup,
                 "tailnet_port": network["tailnet_port"]}
 

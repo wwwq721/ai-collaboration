@@ -181,16 +181,22 @@ class DSHAdapter:
             return {"chat_state": "idle"}
         return {}
 
+    def _bridge_address_published(self):
+        state = dsh_transport.published_state()
+        if not state or state.get("protocol") != dsh_transport.PROTOCOL:
+            return False
+        try:
+            dsh_transport.DshTransport._validated_base(state.get("base_url"))
+        except BridgeError:
+            return False
+        return True
+
+    def is_installed(self):
+        return self._bridge_address_published() and dsh_transport.default_token_file().is_file()
+
     def check_dependencies(self):
         """Read-only local facts about the registered bridge and bundle."""
-        state = dsh_transport.published_state()
-        url_ready = False
-        if state and state.get("protocol") == dsh_transport.PROTOCOL:
-            try:
-                dsh_transport.DshTransport._validated_base(state.get("base_url"))
-                url_ready = True
-            except BridgeError:
-                url_ready = False
+        url_ready = self._bridge_address_published()
         token_ready = bool(dsh_transport._read_text(str(dsh_transport.default_token_file())))
         bundle = self.root / "dsh-bridge" / "package.json"
         try:

@@ -8,7 +8,7 @@ import httpx
 
 from network_transport import PairedIPSyncTransport, PairedIPTransport, _ip, read_minis_devices
 from send import BridgeError
-from tailnet import DEVICE_PATTERN, PEERS_PATH, dns_name, enabled, port_for, read_status, status_nodes
+from tailnet import DEVICE_PATTERN, PEERS_PATH, dns_name, enabled, port_for, read_status, software_names, status_nodes
 
 
 def network_candidates(local):
@@ -79,8 +79,12 @@ def probe(candidate):
         if not isinstance(receivers, dict) or not all(DEVICE_PATTERN.fullmatch(device) and isinstance(alias, str)
                                                      for device, alias in receivers.items()):
             return None
+        software = result.get("software", {})
+        if not isinstance(software, dict) or set(software) - {device, *receivers}:
+            return None
         return {"device_id": device, "caller": caller, "name": name, "base_url": base_url,
-                "alias": str(result.get("alias") or "")[:100], "ip": address, "receivers": receivers}
+                "alias": str(result.get("alias") or "")[:100], "ip": address, "receivers": receivers,
+                "software": {key: software_names(names) for key, names in software.items()}}
     except (httpx.HTTPError, BridgeError, ValueError, OSError):
         return None
 
@@ -146,6 +150,13 @@ def backend_for(local, device):
     if not relay:
         raise BridgeError("目标设备的协作后台或收件器尚未在线")
     return relay
+
+
+def device_software(local, device, root):
+    if device == local["device_id"]:
+        from host_adapters import local_software_names
+        return local_software_names(local, root)
+    return backend_for(local, device).get("software", {}).get(device)
 
 
 def native_url(local, device):

@@ -39,6 +39,19 @@ def is_external_a2a(peer):
     return peer.get("transport") == "a2a" or peer.get("software") == "a2a"
 
 
+def tailnet_external_peer(peer):
+    """Keep independent A2A targets and discard old aliases for the local relay."""
+    if not is_external_a2a(peer):
+        return False
+    url = peer.get("url")
+    try:
+        endpoint = urlsplit(url) if isinstance(url, str) else None
+    except ValueError:
+        return True  # Leave unrecognized configuration to normal validation.
+    return not (endpoint and endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
+                and endpoint.path.startswith("/agents/"))
+
+
 def external_a2a_ready(local, peer, alias=None, *, require_verified=True):
     """Check only locally configured egress facts; never learns trust from a URL.
 

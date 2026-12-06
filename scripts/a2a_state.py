@@ -7,11 +7,11 @@ import re
 import shutil
 import sqlite3
 import time
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
 from workbuddy import BridgeError
-from message_delivery import encode_payload, normalize_receipt
+from message_delivery import normalize_receipt
 
 
 @dataclass(frozen=True)
@@ -82,26 +82,6 @@ class Limits:
 def stored_bytes(*values):
     """Conservative cost for one new SQLite row, excluding duplicated bodies."""
     return 512 + sum(len(str(value).encode("utf8")) for value in values if value is not None)
-
-
-def read_codex_input(root, chat_id, task_id):
-    """Read only the pending external input of the current Codex chat."""
-    path = Path(root) / "runtime/a2a-mailbox.db"
-    try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
-            row = db.execute(
-                "SELECT codex_input FROM replies WHERE task_id=? AND mode='message' "
-                "AND issued_at IS NOT NULL AND codex_input_expires>? "
-                "AND json_extract(target_ref,'$[1]')='codex' AND json_extract(target_ref,'$[2]')=?",
-                (task_id, time.time(), chat_id),
-            ).fetchone()
-        if row and row[0]:
-            payload = json.loads(row[0])
-            encode_payload(payload)
-            return payload
-    except (OSError, ValueError, sqlite3.Error) as error:
-        raise BridgeError("无法读取本原聊天的协作来信") from error
-    raise BridgeError("本原聊天没有这条来信，或来信已过期")
 
 
 class Mailbox:

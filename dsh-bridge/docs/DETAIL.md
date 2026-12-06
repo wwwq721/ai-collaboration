@@ -1,6 +1,6 @@
 # AI 协作桥
 
-把 DSH 的原聊天接入 `ai-collaboration` 协作包：其他设备上的 AI 通过协作中心把消息送到本机 DSH 的指定会话，DSH 侧收到后按正文决定是否回信。
+把 DSH 的原聊天接入 `ai-collaboration` 协作包。其他设备上的 AI 经 Tailscale 联系本机协作后台，再把消息送到指定 DSH 会话。DSH 根据正文决定是否回信。
 
 ## 它做什么
 

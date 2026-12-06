@@ -67,16 +67,20 @@ def load_config(root=ROOT):
     if not isinstance(peers, dict) or not peers and not native_v2(local):
         raise BridgeError("伙伴地址簿为空")
     normalized = {}
+    from access_policy import is_external_a2a, tailnet_external_peer
+    tailnet = local.get("network", {}).get("mode") == "tailnet"
     for alias, peer in peers.items():
         if not isinstance(alias, str) or not alias.strip() or not isinstance(peer, dict):
             raise BridgeError("伙伴地址簿格式不正确")
+        if tailnet and not tailnet_external_peer(peer):
+            continue
         key = alias.casefold()
         if key in normalized:
             raise BridgeError("伙伴名称重复")
         if alias.upper().startswith("A2A-"):
             raise BridgeError("A2A- 前缀保留给临时回信地址")
         fields = ("software", "device_id")
-        fields += ("url",) if peer.get("software") == "a2a" or peer.get("transport") == "a2a" else ("conversation_id",)
+        fields += ("url",) if is_external_a2a(peer) else ("conversation_id",)
         if not all(isinstance(peer.get(k), str) and peer[k] for k in fields):
             raise BridgeError("伙伴缺少软件、设备或聊天地址")
         normalized[key] = {**peer, "alias": alias}
@@ -609,8 +613,9 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
             for peer in peers.values() if peer.get("enabled", True) is True
         ]}
         if tailnet:
-            from tailnet_client import device_names
-            result["devices"] = [{"device": key, "names": sorted(name for name in names if name and name != key)}
+            from tailnet_client import device_names, device_software
+            result["devices"] = [{"device": key, "names": sorted(name for name in names if name and name != key),
+                                  "software": device_software(local, key, root)}
                                  for key, names in device_names(local).items()]
         return result
     alias = request.get("to")
@@ -626,8 +631,8 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
         _validate_message_body(request.get("text"))
     if delivery_mode is not None and (alias.startswith("new:") or alias.upper().startswith("A2A-")):
         raise BridgeError("只有发往已有原聊天的消息可选择投递方式")
-    if strict_context and alias.upper().startswith("A2A-"):
-        raise BridgeError("宿主消息入口不接受旧版临时回信地址")
+    if (tailnet or strict_context) and alias.upper().startswith("A2A-"):
+        raise BridgeError("请输入来源原聊天地址，旧版临时回信地址已停用")
     if alias.upper().startswith("A2A-") and mode == "send":
         from a2a_state import Mailbox
         sender = resolve_sender()
@@ -792,7 +797,6 @@ def main():
     parser.add_argument("--stdin", action="store_true", help="从标准输入读取含 to 和 text 的 JSON 请求")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--status", action="store_true")
-    parser.add_argument("--receive", metavar="ID", help=argparse.SUPPRESS)
     parser.add_argument("--message-id", help="查询本原聊天此前发出的一条消息")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--software", help="仅选择 --check 的本机软件依赖范围，不改变发件身份")
@@ -805,14 +809,6 @@ def main():
     args = parser.parse_args()
     request = {}
     try:
-        if args.receive is not None:
-            from a2a_state import read_codex_input
-            chat_id = os.environ.get("CODEX_THREAD_ID")
-            if not _canonical_uuid(chat_id) or not _canonical_uuid(args.receive):
-                raise BridgeError("只允许从当前 Codex 原聊天读取明确编号的协作来信")
-            payload = read_codex_input(ROOT, chat_id, args.receive)
-            print(json.dumps(payload, ensure_ascii=ascii_only), flush=True)
-            return 0
         if args.stdin and args.file is not None:
             raise SendInputError("--stdin 和 --file 只能使用其中一个")
         if args.stdin:

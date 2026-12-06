@@ -97,9 +97,10 @@ class BearerAccess:
         presented = headers.get(b"authorization", b"")
         devices = self.device_tokens() if self.device_tokens else {}
         device_credentials = (("device:" + device, token) for device, token in devices.items())
-        for name, token in chain(self.tokens.items(), device_credentials):
-            if hmac.compare_digest(presented, b"Bearer " + token.encode("utf-8")):
-                return await self.admit(scope, receive, send, headers, name)
+        if not self.tailnet or self.direct_loopback(scope, headers):
+            for name, token in chain(self.tokens.items(), device_credentials):
+                if hmac.compare_digest(presented, b"Bearer " + token.encode("utf-8")):
+                    return await self.admit(scope, receive, send, headers, name)
         if self.tailnet and not presented and self.tailnet_path(path):
             hosts = [value for key, value in scope["headers"] if key == b"host"]
             if len(hosts) == 1:
@@ -118,14 +119,18 @@ class BearerAccess:
                 or path.startswith((NATIVE_PATH + "/", "/collaboration/receipts/"))
                 or path.startswith("/devices/") and path.endswith(("/next", "/ack", "/authorize", "/control/result")))
 
-    async def admit(self, scope, receive, send, headers, name):
+    @staticmethod
+    def direct_loopback(scope, headers):
         try:
             host = urlsplit("http://" + headers.get(b"host", b"").decode("latin1")).hostname
         except ValueError:
             host = None
-        direct_loopback = (scope.get("client") and scope["client"][0] in {"127.0.0.1", "::1"}
-                           and host in {"127.0.0.1", "::1"}
-                           and not any(k == b"forwarded" or k.startswith(b"x-forwarded-") for k in headers))
+        return bool(scope.get("client") and scope["client"][0] in {"127.0.0.1", "::1"}
+                    and host in {"127.0.0.1", "::1"}
+                    and not any(k == b"forwarded" or k.startswith(b"x-forwarded-") for k in headers))
+
+    async def admit(self, scope, receive, send, headers, name):
+        direct_loopback = self.direct_loopback(scope, headers)
         scope["no_bridge_legacy_write_allowed"] = bool(
             self.bridge is None and self.legacy_local_only
             and not name.startswith(("device:", "chat:", "origin:")) and direct_loopback)
@@ -549,14 +554,18 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         raise ValueError("设备和原聊天身份使用保留前缀")
     managed = config.get("managed_ui") is True
     native_protocol = native_enabled(local)
-    from tailnet import Authority, enabled as tailnet_enabled
-    tailnet = Authority(local) if native_protocol and tailnet_enabled(local) else None
+    from tailnet import Authority, enabled as tailnet_enabled, software_names
+    if tailnet_enabled(local) and not native_protocol:
+        raise ValueError("Tailscale 私网后台需要原生聊天协议 2")
+    tailnet = Authority(local) if tailnet_enabled(local) else None
+    if tailnet:
+        tokens = {name: value for name, value in tokens.items() if name == "local"}
     codex_server = None
     if native_protocol and deliver is native_deliver and local.get("platform") != "minis":
         from codex_ipc import CodexAppServer
         codex_server = CodexAppServer()
     messages = config.get("message_delivery") is True or native_protocol
-    if managed or messages:
+    if not tailnet and (managed or messages):
         tokens.update({"chat:" + alias: token for alias, token in config.get("chat_tokens", {}).items()})
     if any(not isinstance(v, str) or len(v) < 32 for v in tokens.values()) or len(set(tokens.values())) != len(tokens):
         raise ValueError("A2A 访问令牌未配置")
@@ -590,6 +599,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     stores, routes, handlers = {}, [], []
     resumed_tasks, result_dispatches = set(), {}
     delivery_locks, delivery_users = {}, {}
+    receiver_software = {}
 
     def local_adapter(software):
         from host_adapters import get_adapter
@@ -731,7 +741,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                                                enable_v0_3_compat=True)
         routes.append(Mount(NATIVE_PATH, app=Starlette(routes=native_routes)))
 
-    for alias, peer in peers.items():
+    for alias, peer in (() if tailnet else peers.items()):
         from access_policy import external_a2a_ready
         external = peer.get("transport") == "a2a" or peer["software"] == "a2a"
         if external and (not (managed or messages) or not external_a2a_ready(local, peer)):
@@ -1013,17 +1023,24 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     async def health(request):
         info = {"service": "ai-collaboration-a2a"}
         if request.scope.get("a2a_caller") == "local":
-            info.update(instance=instance, agents=list(stores), pid=os.getpid(), device_pairing_ready=native_protocol)
+            info.update(instance=instance, agents=list(stores), pid=os.getpid(),
+                        device_pairing_ready=native_protocol and not tailnet, tailnet=bool(tailnet))
         return JSONResponse(info)
 
     async def tailnet_peers(request):
         caller = request.scope.get("tailnet_device")
         if not tailnet or not caller:
             return JSONResponse({"error": "private_connection_required"}, 403)
+        from host_adapters import local_software_names
+        installed = await asyncio.to_thread(local_software_names, local, root)
         online = await asyncio.to_thread(devices.online_devices)
+        receivers = tailnet.names(online)
+        for device in receiver_software.keys() - receivers.keys():
+            del receiver_software[device]
         return JSONResponse({"device_id": local["device_id"], "alias": local.get("tailnet_alias", ""),
                              "caller_device_id": caller, "protocol": 2,
-                             "receivers": tailnet.names(online)},
+                             "receivers": receivers,
+                             "software": {**receiver_software, local["device_id"]: installed}},
                             headers={"Cache-Control": "no-store"})
 
     async def public_package(request):
@@ -1052,8 +1069,9 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         device_id = authorized_device(request)
         if not device_id:
             return JSONResponse({"error": "forbidden"}, 403)
+        private = bool(request.scope.get("tailnet_device"))
         if (bridge and request.query_params.get("policy") != "2"
-                or request.scope.get("tailnet_device") and request.query_params.get("native_chat_protocol") != "2"):
+                or private and request.query_params.get("native_chat_protocol") != "2"):
             return JSONResponse({"error": "update_receiver_before_delivery"}, 409)
         try:
             wait = float(request.query_params.get("wait", "25"))
@@ -1061,6 +1079,12 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 raise ValueError()
         except ValueError:
             return JSONResponse({"error": "invalid_wait"}, 400)
+        announced = request.query_params.get("software") if private else None
+        if announced is not None:
+            try:
+                announced = software_names(json.loads(announced))
+            except (ValueError, RecursionError):
+                return JSONResponse({"error": "invalid_software_catalogue"}, 400)
         until = time.monotonic() + wait
         while True:
             check = (lambda row: bridge.decision(row)["contact"]) if bridge else None
@@ -1069,8 +1093,13 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                                                               or native_protocol and request.query_params.get("native_chat_protocol") == "2"),
                                              wait_capable=request.query_params.get("wait_delivery") == "1",
                                               status_query=request.query_params.get("status_query") == "1",
-                                              tailnet=bool(request.scope.get("tailnet_device")),
+                                              tailnet=private,
                                              **({"native_chat_protocol": 2} if native_protocol and request.query_params.get("native_chat_protocol") == "2" else {}))
+            if private:
+                if announced is None:
+                    receiver_software.pop(device_id, None)
+                else:
+                    receiver_software[device_id] = announced
             if result["state"] != "empty" or time.monotonic() >= until or await request.is_disconnected():
                 return JSONResponse(result, headers={"Cache-Control": "no-store"})
             await asyncio.sleep(.25)
@@ -1154,7 +1183,8 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     routes.append(Route("/shutdown", stop, methods=["POST"]))
     routes.append(Route("/devices/{device_id}/next", poll_device, methods=["GET"]))
     routes.append(Route("/devices/{device_id}/ack", acknowledge_device, methods=["POST"]))
-    routes.append(Route("/devices/{device_id}/reply", reply_device, methods=["POST"]))
+    if not tailnet:
+        routes.append(Route("/devices/{device_id}/reply", reply_device, methods=["POST"]))
     if bridge:
         async def authorize(request):
             device_id = authorized_device(request)
@@ -1203,9 +1233,10 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
             return JSONResponse({"state": "accepted"})
 
         routes += [Route("/devices/{device_id}/authorize", authorize, methods=["POST"]),
-                   Route("/devices/{device_id}/notification", notification, methods=["POST"]),
-                   Route("/collaboration/consume", consume, methods=["POST"]),
-                   Route("/collaboration/reply", reply_local, methods=["POST"])]
+                   Route("/collaboration/consume", consume, methods=["POST"])]
+        if not tailnet:
+            routes += [Route("/devices/{device_id}/notification", notification, methods=["POST"]),
+                       Route("/collaboration/reply", reply_local, methods=["POST"])]
 
     if native_protocol:
         def query_host(data, fields):

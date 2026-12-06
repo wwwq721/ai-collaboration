@@ -24,6 +24,13 @@ def enabled(local):
     return local.get("network", {}).get("mode") == "tailnet"
 
 
+def software_names(values):
+    from access_policy import valid_native_software
+    if not isinstance(values, list) or not all(valid_native_software(value) for value in values):
+        raise ValueError("设备软件目录格式无效")
+    return sorted(set(values))
+
+
 def wire_device(stable_id):
     if not isinstance(stable_id, str) or not DEVICE_PATTERN.fullmatch("ts-" + stable_id):
         raise BridgeError("Tailscale 没有返回有效的设备编号")
