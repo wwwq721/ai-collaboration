@@ -123,6 +123,12 @@ def completed(value, returncode=0):
     return SimpleNamespace(stdout=json.dumps(value), stderr="private diagnostic", returncode=returncode)
 
 
+def prompt_file_rejection(*, stderr=False):
+    diagnostic = json.dumps({"error": "invalid_args",
+                             "message": "unknown option: --prompt-file. minis-scheduled accepts --prompt, --session"})
+    return SimpleNamespace(stdout="" if stderr else diagnostic, stderr=diagnostic if stderr else "", returncode=1)
+
+
 def status(session_id, **fields):
     return {"ok": True, "tool": "minis-sessions-cli", "action": "status",
             "data": {"session_id": session_id, **fields}}
@@ -326,6 +332,12 @@ class MinisAdapterTests(unittest.TestCase):
             completed(created_task("x", "wrong-label", "root")),
             completed(created_task("x", "a2a-msg", "other")),
             completed(created_task("x", "a2a-msg", "root"), returncode=1),
+            completed({"error": "invalid_args", "message": "unknown option: --prompt-file", "created": {"id": "x"}},
+                      returncode=1),
+            completed({"error": "other", "message": "unknown option: --prompt-file"}, returncode=1),
+            SimpleNamespace(stdout=json.dumps(created_task("x", "a2a-msg", "root")),
+                            stderr=prompt_file_rejection().stdout, returncode=1),
+            SimpleNamespace(stdout="unknown option: --prompt-file", stderr="", returncode=1),
             RuntimeError("secret prompt details"),
         ):
             runner = Runner(completed(status("root")), schedule_result)
@@ -336,6 +348,37 @@ class MinisAdapterTests(unittest.TestCase):
             self.assertEqual(len(runner.calls), 2)
             argv = runner.calls[1][0]
             self.assertFalse(Path(argv[argv.index("--prompt-file") + 1]).exists())
+
+    def test_parser_rejection_reuses_the_same_label_and_exact_prompt(self):
+        body = "界" * 2730 + "xy"
+        self.assertEqual(len(body.encode("utf-8")), 8192)
+        for stderr in (False, True):
+            runner = Runner(completed(status("root")), prompt_file_rejection(stderr=stderr),
+                            completed(created_task("task-123", "a2a-msg", "root")))
+            with self.subTest(stderr=stderr):
+                result = minis.invoke({}, {"conversation_id": "root"}, "send", body, "msg", runner=runner)
+            self.assertEqual((result["state"], result["scheduled_task_id"]), ("accepted", "task-123"))
+            first, second = [call[0] for call in runner.calls[1:]]
+            self.assertEqual(first[:-2], second[:-2])
+            self.assertEqual(first[-2], "--prompt-file")
+            self.assertFalse(Path(first[-1]).exists())
+            self.assertEqual(second[-2:], ["--prompt", body])
+
+    def test_oversized_legacy_prompt_is_not_submitted(self):
+        runner = Runner(completed(status("root")), prompt_file_rejection())
+        with self.assertRaises(BridgeError) as caught:
+            minis.invoke({}, {"conversation_id": "root"}, "send", "界" * 2731, "msg", runner=runner)
+        self.assertEqual(caught.exception.state, "not_sent")
+        self.assertIn("8192", str(caught.exception))
+        self.assertEqual(len(runner.calls), 2)
+
+    def test_ambiguous_fallback_never_makes_a_third_attempt(self):
+        runner = Runner(completed(status("root")), prompt_file_rejection(),
+                        completed({"created": {"id": "unverified-task"}}, returncode=1))
+        with self.assertRaises(BridgeError) as caught:
+            minis.invoke({}, {"conversation_id": "root"}, "send", "hello", "msg", runner=runner)
+        self.assertEqual(caught.exception.state, "uncertain")
+        self.assertEqual(len(runner.calls), 3)
 
     def test_unreadable_or_mismatched_status_does_not_prove_session(self):
         for result in (completed({"ok": True, "data": {"title": "some chat"}}),

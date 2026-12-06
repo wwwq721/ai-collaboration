@@ -14,6 +14,7 @@ from workbuddy import BridgeError
 ROOT = Path(__file__).resolve().parent.parent
 _MAX_PARENT_HOPS = 16
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
+_LEGACY_PROMPT_BYTES = 8192
 
 
 def _run(argv, runner, *, root=None, timeout=30):
@@ -54,6 +55,32 @@ def _json_result(result, *, uncertain=False):
         state = "uncertain" if uncertain else "not_sent"
         raise BridgeError("Minis CLI 回执格式不受支持", state)
     return value
+
+
+def _prompt_file_rejected(result):
+    """Only the scheduler's argument-parser rejection proves no task was created."""
+    if getattr(result, "returncode", 0) <= 0:
+        return False
+    streams = (getattr(result, "stdout", ""), getattr(result, "stderr", ""))
+    outputs = {part.strip() for part in streams if isinstance(part, str) and part.strip()}
+    if len(outputs) != 1:
+        return False
+    try:
+        payload = json.loads(outputs.pop())
+    except ValueError:
+        return False
+    if not isinstance(payload, dict) or set(payload) != {"error", "message"} or payload["error"] != "invalid_args":
+        return False
+    message = payload["message"]
+    option = "unknown option: --prompt-file"
+    return isinstance(message, str) and (message == option or message.startswith(option + ". minis-scheduled accepts "))
+
+
+def _schedule(argv, runner, *, root):
+    try:
+        return _run(argv, runner, root=root)
+    except Exception as error:
+        raise BridgeError("Minis 定时任务结果不明，请核对原任务，勿自动重发", "uncertain") from error
 
 
 def _session_record(value):
@@ -354,33 +381,29 @@ def invoke(local, peer, mode, text="", message_id=None, source="", wait_idle=0,
     if not isinstance(message_id, str) or not _SAFE_ID.fullmatch(message_id):
         raise BridgeError("Minis 原生投递需要有效的唯一消息号")
 
-    label_id = re.sub(r"[^A-Za-z0-9._:-]", "-", message_id)
-    # --prompt carries the body through argv, and the scheduler truncates it at
-    # about 8 KiB in the middle of a UTF-8 sequence. --prompt-file has no such
-    # cap; the file is read when the task is created, so it can go right after.
+    label = "a2a-" + message_id
+    argv = ["minis-scheduled", "create", "--target", "follow-up", "--session", target,
+            "--after", "1s", "--label", label]
     handle, body_path = tempfile.mkstemp(prefix="a2a-body-", suffix=".md")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(text)
-        argv = [
-            "minis-scheduled", "create", "--target", "follow-up", "--session", target,
-            "--after", "1s", "--label", "a2a-" + label_id, "--prompt-file", body_path,
-        ]
-        # From this point the scheduler may have accepted the task even when the
-        # process exits abnormally or its receipt is unreadable. Never retry here.
-        try:
-            result = _run(argv, runner, root=root)
-        except Exception as error:
-            raise BridgeError("Minis 定时任务结果不明，请核对原任务，勿自动重发", "uncertain") from error
+        result = _schedule([*argv, "--prompt-file", body_path], runner, root=root)
     finally:
         try:
             os.unlink(body_path)
         except OSError:
             pass
+    # An explicit parser rejection happens before scheduling. Any other failure
+    # could follow a successful submission, so it must never cause a second call.
+    if _prompt_file_rejected(result):
+        if len(text.encode("utf-8")) > _LEGACY_PROMPT_BYTES:
+            raise BridgeError(f"本机 Minis 不支持 --prompt-file，正文及来源超过 {_LEGACY_PROMPT_BYTES} 字节，未投递")
+        result = _schedule([*argv, "--prompt", text], runner, root=root)
     if getattr(result, "returncode", 1) != 0:
         raise BridgeError("Minis 定时任务未返回可确认的接纳结果，请核对后再处理", "uncertain")
     payload = _json_result(result, uncertain=True)
-    task_id = _created_task(payload, "a2a-" + label_id, target)
+    task_id = _created_task(payload, label, target)
     if task_id is None:
         raise BridgeError("Minis 定时任务回执缺少任务号，请核对原任务，勿自动重发", "uncertain")
     return {"state": "accepted", "scheduled_task_id": task_id, "route": "follow-up"}
