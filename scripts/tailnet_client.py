@@ -58,7 +58,8 @@ def probe(candidate):
     expected, name, address, port = candidate
     base_url = f"https://{name}:{port}"
     try:
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=2,
+        # A cold Tailnet route can take several seconds to negotiate TLS.
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=8,
                           transport=PairedIPSyncTransport(name, port, address)) as client:
             with client.stream("GET", base_url + PEERS_PATH) as response:
                 response.raise_for_status()

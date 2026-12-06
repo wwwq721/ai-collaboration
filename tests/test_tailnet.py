@@ -6,6 +6,7 @@ import time
 import unittest
 import uuid
 from contextlib import AsyncExitStack
+from ipaddress import IPv4Network
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,7 +20,7 @@ from device_receiver import Receiver
 from managed_setup import enable_tailnet
 from send import BridgeError, resolve_target, run
 from tailnet import Authority, PEERS_PATH
-from tailnet_client import backend_for, discover, resolve_device
+from tailnet_client import PairedIPSyncTransport, backend_for, discover, probe, resolve_device
 
 
 BASE = "https://desk.demo.ts.net:18444"
@@ -107,6 +108,24 @@ class TailnetIdentity(unittest.TestCase):
 
 
 class TailnetRouting(unittest.TestCase):
+    def test_probe_accepts_backend_after_slow_tls_handshake(self):
+        address = str(IPv4Network("100.64.0.0/10")[43])
+        candidate = ("ts-nOther", "other.demo.ts.net", address, 18444)
+
+        def slow_handshake(request):
+            if request.extensions["timeout"]["connect"] < 6:
+                raise httpx.ConnectTimeout("simulated TLS handshake timeout", request=request)
+            return httpx.Response(200, json={"protocol": 2, "device_id": "ts-nOther",
+                                            "caller_device_id": "ts-nDesk", "receivers": {}})
+
+        def transport(name, port, ip):
+            return PairedIPSyncTransport(name, port, ip, inner=httpx.MockTransport(slow_handshake))
+
+        with patch("tailnet_client.PairedIPSyncTransport", side_effect=transport):
+            backend = probe(candidate)
+        self.assertIsNotNone(backend)
+        self.assertEqual(backend["device_id"], "ts-nOther")
+
     def test_recipient_uses_its_backend_and_phone_uses_available_relay(self):
         local = settings()
         first = {"device_id": "ts-nOther", "caller": "ts-nDesk", "name": "other.demo.ts.net", "alias": "laptop",
