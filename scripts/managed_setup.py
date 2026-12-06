@@ -326,6 +326,54 @@ def enable_native(root):
         return {**result, "changed": True, "backup": backup, "restart_required": True}
 
 
+def enable_tailnet(root, port=None):
+    """Adopt the local Tailscale device while the previous service is stopped."""
+    from copy import deepcopy
+    from tailnet import DEFAULT_PORT, enabled, port_for, read_status, status_nodes
+
+    root = Path(root).resolve()
+    with _lock(root):
+        root, previous, _, _ = _configs(root)
+        local = deepcopy(previous)
+        current_port = port_for(previous) if enabled(previous) else DEFAULT_PORT
+        network = {"mode": "tailnet", "tailnet_port": current_port if port is None else port}
+        local["network"] = network
+        port_for(local)
+        if local.get("platform") == "minis":
+            from tailnet_client import prepare as discover_backend
+            network["native_chat_protocol"] = 2
+            old_id = local["device_id"]
+            discover_backend(local)
+            local.pop("_tailnet_backends", None)
+        else:
+            old_id = local["device_id"]
+            node, _ = status_nodes(read_status())
+            local["device_id"] = node.device
+            config = local.setdefault("a2a", {})
+            config["native_chat_protocol"] = 2
+            tokens = config.setdefault("tokens", {})
+            if not isinstance(tokens.get("local"), str) or len(tokens["local"]) < 32:
+                tokens["local"] = secrets.token_urlsafe(32)
+        if old_id != local["device_id"]:
+            local.setdefault("tailnet_alias", old_id)
+        if local == previous:
+            return {"enabled": True, "changed": False, "restart_required": False}
+        if local.get("platform") != "minis":
+            _recorded_service_stopped(root)
+        from contextlib import ExitStack
+        from chat_address import uses_upstream
+        with ExitStack() as stack:
+            stack.enter_context(_stopped(root, previous))
+            if local.get("platform") != "minis" and uses_upstream(previous):
+                stack.enter_context(_stopped(root, local))
+            in_flight = _counts(root)
+            if in_flight["unavailable"] or in_flight["active"]:
+                raise SetupError("尚有待确认任务或状态不可核查，未切换私网接入")
+            backup = _transaction(root, {root / "local.json": local})
+        return {"enabled": True, "changed": True, "restart_required": True, "backup": backup,
+                "tailnet_port": network["tailnet_port"]}
+
+
 def prepare(root, verified_refs):
     """Bind only exact, previously registered and actually verified chat addresses."""
     root = Path(root).resolve()
@@ -395,7 +443,7 @@ def prepare(root, verified_refs):
 @contextmanager
 def _stopped(root, local):
     from chat_address import uses_upstream
-    if uses_upstream(local):
+    if uses_upstream(local) or local.get("platform") == "minis":
         from device_receiver import _instance_lock
         from workbuddy import BridgeError
         try:
@@ -500,8 +548,9 @@ def bind_phone_sources(root, verified_sources):
 
 def main():
     parser = argparse.ArgumentParser(description="核对原聊天接入；不接收或显示密钥")
-    parser.add_argument("action", choices=("inspect", "enable-native", "prepare", "phone-sources"))
+    parser.add_argument("action", choices=("inspect", "enable-native", "enable-tailnet", "prepare", "phone-sources"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--tailnet-port", type=int)
     parser.add_argument("--verify", nargs=3, action="append", metavar=("DEVICE", "SOFTWARE", "CHAT"))
     parser.add_argument("--bind", nargs=4, action="append", metavar=("ALIAS", "DEVICE", "SOFTWARE", "CHAT"))
     args = parser.parse_args()
@@ -510,6 +559,8 @@ def main():
             result = inspect(args.root)
         elif args.action == "enable-native":
             result = enable_native(args.root)
+        elif args.action == "enable-tailnet":
+            result = enable_tailnet(args.root, args.tailnet_port)
         elif args.action == "prepare":
             result = prepare(args.root, args.verify or [])
         else:

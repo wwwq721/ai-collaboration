@@ -68,8 +68,7 @@ class ManagedBridge:
                     # A historical per-chat token cannot become a device key.
                     return peer if self.policy.native_ready(peer) else None
                 if principal.startswith("device:"):
-                    allowed = (principal[7:] in self.local["a2a"].get("device_tokens", {})
-                               and ref[0] == principal[7:])
+                    allowed = ref[0] == principal[7:] and self.policy.known_device(ref[0])
                 else:
                     allowed = (principal == "local" and direct_loopback
                                and ref[0] == self.local.get("device_id"))

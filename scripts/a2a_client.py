@@ -79,31 +79,43 @@ async def query_receipt(request, job, http=None, *, include_progress=False):
     from result_watcher import _message_target
     from chat_address import uses_upstream
     local, peer = request["local"], request["peer"]
+    tailnet = local.get("network", {}).get("mode") == "tailnet"
+    if tailnet and isinstance(job.get("peer"), dict):
+        peer = job["peer"]
     validate_central(local, peer)
-    base = (local.get("network", {}).get("base_url", "") if uses_upstream(local)
-            else "http://127.0.0.1:" + str(local.get("a2a", {}).get("port", 8788)))
+    base = (peer["url"].rsplit("/native/v2", 1)[0] if tailnet else
+            local.get("network", {}).get("base_url", "") if uses_upstream(local) else
+            "http://127.0.0.1:" + str(local.get("a2a", {}).get("port", 8788)))
     url = base.rstrip("/") + "/collaboration/receipts/" + quote(job["id"], safe="")
     if include_progress:
         url += "?include_progress=1"
+    from chat_address import source_headers
+    token = request.get("token")
+    route = None
+    if tailnet:
+        from tailnet_client import backend_for_url
+        route = backend_for_url(local, peer["url"])
+        token = None if route else local.get("a2a", {}).get("tokens", {}).get("local")
+        if peer["url"] != request["peer"]["url"]:
+            http = None
+    headers = {**({"Authorization": "Bearer " + token} if token else {}), **source_headers(local, job["origin"])}
     if http is None:
         options = {}
-        if local.get("network", {}).get("mode") == "paired_ip":
+        if route:
+            from tailnet_client import transport_for
+            options = {"transport": transport_for(route)}
+        elif local.get("network", {}).get("mode") == "paired_ip":
             from network_transport import build_http_options
             options = build_http_options(local, peer)
-        else:
+        elif not tailnet:
             from device_receiver import proxy_url
             proxy = proxy_url(local)
             if proxy:
                 options["proxy"] = proxy
-        from chat_address import source_headers
-        headers = {"Authorization": "Bearer " + request["token"],
-                   **source_headers(local, job["origin"])}
         async with httpx.AsyncClient(headers=headers,
                                      timeout=20, trust_env=False, follow_redirects=False, **options) as client:
-            return await query_receipt(request, job, client, include_progress=include_progress)
-    from chat_address import source_headers
-    response = await http.get(url, headers={"Authorization": "Bearer " + request["token"],
-                                          **source_headers(local, job["origin"])})
+            return await query_receipt({**request, "peer": peer}, job, client, include_progress=include_progress)
+    response = await http.get(url, headers=headers)
     if response.status_code == 404:
         return {"state": "waiting", "stage": "relay"}
     response.raise_for_status()
@@ -136,8 +148,12 @@ async def exchange_message(request, client, http):
     from access_policy import chat_ref
     if chat_ref(sender) != chat_ref(request.get("origin") or {}):
         raise ValueError("current host identity does not match prepared sender")
-    request["token"] = source_token(local, peers, request.get("origin") or {})
-    http.headers["Authorization"] = "Bearer " + request["token"]
+    route = {"destination": peer["url"]} if local.get("network", {}).get("mode") == "tailnet" else {}
+    request["token"] = source_token(local, peers, request.get("origin") or {}, **route)
+    if request["token"]:
+        http.headers["Authorization"] = "Bearer " + request["token"]
+    else:
+        http.headers.pop("Authorization", None)
     from chat_address import source_headers, ref_dict
     http.headers.update(source_headers(local, sender))
     pending = PendingResults(Path(request["root"]))
@@ -207,6 +223,7 @@ async def exchange_message(request, client, http):
 
 async def exchange(request):
     peer = request["peer"]
+    tailnet = request.get("local", {}).get("network", {}).get("mode") == "tailnet"
     from delivery_ticket import managed
     from chat_address import enabled, source_headers, uses_upstream
     central_v2 = enabled(request.get("local", {})) and peer.get("local_a2a")
@@ -215,7 +232,8 @@ async def exchange(request):
         from send import load_config
         validate_central(request["local"], peer)
         _, peers = load_config(Path(request["root"]))
-        request["token"] = source_token(request["local"], peers, request.get("origin") or {})
+        route = {"destination": peer["url"]} if tailnet else {}
+        request["token"] = source_token(request["local"], peers, request.get("origin") or {}, **route)
     url = peer["url"].rstrip("/")
     if urlsplit(url).scheme not in {"http", "https"}:
         raise ValueError("A2A 地址须为 HTTP 或 HTTPS")
@@ -230,13 +248,18 @@ async def exchange(request):
         from host_adapters import ChatRef
         source = json.dumps(ChatRef.from_peer(request["origin"]).to_dict(), sort_keys=True, separators=(",", ":"))
     options = {"proxy": request["proxy_url"]} if request.get("proxy_url") else {}
-    if request.get("local", {}).get("network", {}).get("mode") == "paired_ip":
+    if tailnet:
+        from tailnet_client import backend_for_url, transport_for
+        route = backend_for_url(request["local"], url)
+        options = {"transport": transport_for(route)} if route else {}
+    elif request.get("local", {}).get("network", {}).get("mode") == "paired_ip":
         from network_transport import build_http_options
         options = build_http_options(request["local"], peer)
     async with httpx.AsyncClient(headers=headers, timeout=45, trust_env=False, follow_redirects=False, **options) as http:
         card = await A2ACardResolver(http, base_url=url).get_agent_card()
-        if token and any(origin(interface.url) != origin(url) for interface in card.supported_interfaces):
-            raise ValueError("Agent Card 指向其他站点，未转送访问令牌")
+        if (token or tailnet) and any(origin(interface.url) != origin(url) for interface in card.supported_interfaces):
+            reason = "未转送访问令牌" if token else "未发送"
+            raise ValueError("Agent Card 指向其他站点，" + reason)
         # SDK polling forces return_immediately, even if the request asks
         # to wait for the new Codex address to be available.
         creates_codex = peer.get("create_chat") is True and peer.get("host_software") == "codex"

@@ -1,6 +1,7 @@
 """Paired HTTPS identity, bounded cloning, and real local TLS verification."""
 import asyncio
 from datetime import datetime, timedelta, timezone
+from ipaddress import IPv4Network
 import json
 from pathlib import Path
 import ssl
@@ -21,7 +22,9 @@ from network_transport import (
 from workbuddy import BridgeError
 
 HOST = "pc.tailabc.ts.net"
-IP = "100.108.215.39"
+TEST_NETWORK = IPv4Network("100.64.0.0/10")
+IP = str(TEST_NETWORK[42])
+OTHER_IP = str(TEST_NETWORK[43])
 URL = "https://" + HOST + ":18443"
 
 
@@ -42,12 +45,12 @@ class PairingTests(unittest.TestCase):
         self.assertEqual(resolve_connect_ip(network(), lambda: devices_from_payload(payload)), IP)
 
     def test_selects_full_dns_name_and_ipv4_not_first_device_or_address(self):
-        entries = [{"dnsName": "other.tailabc.ts.net", "ips": ["100.80.1.1"]}] + devices()
+        entries = [{"dnsName": "other.tailabc.ts.net", "ips": [OTHER_IP]}] + devices()
         self.assertEqual(resolve_connect_ip(network(), lambda: entries), IP)
 
     def test_unknown_duplicate_offline_or_ambiguous_ip_is_rejected(self):
         for entries in ([], devices() + devices(), devices(online=False),
-                        devices(ips=[IP, "100.80.1.2"]), devices(ips=["fd7a::1"]),
+                        devices(ips=[IP, OTHER_IP]), devices(ips=["fd7a::1"]),
                         devices(ips=["192.168.1.1"]), devices(dnsName="pc")):
             with self.subTest(entries=entries), self.assertRaises(BridgeError):
                 resolve_connect_ip(network(), lambda: entries)

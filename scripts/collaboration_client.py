@@ -29,11 +29,21 @@ def _token_at(tokens, alias):
     return matches[0] if len(matches) == 1 and isinstance(matches[0], str) and matches[0] else None
 
 
-def source_token(local, peers, origin):
+def source_token(local, peers, origin, destination=None):
     if enabled(local):
         ref = ref_dict(origin)
         if ref["device_id"] != local.get("device_id"):
             raise BridgeError("发件来源不属于本设备")
+        if local.get("network", {}).get("mode") == "tailnet":
+            from tailnet_client import backend_for_url
+            if destination is None:
+                raise BridgeError("Tailscale 发信需要已选定的后台地址")
+            if backend_for_url(local, destination) is not None:
+                return None
+            value = local.get("a2a", {}).get("tokens", {}).get("local")
+            if not isinstance(value, str) or not value:
+                raise BridgeError("本机协作后台尚未初始化")
+            return value
         try:
             native_url(local)
         except (TypeError, ValueError) as error:
@@ -63,6 +73,13 @@ def source_token(local, peers, origin):
 
 def central_peer(local, peer):
     """Managed native chats use the existing central service's A2A route."""
+    if enabled(local) and local.get("network", {}).get("mode") == "tailnet":
+        from tailnet_client import native_url as tailnet_url
+        if peer.get("software") == "a2a" or peer.get("transport") == "a2a":
+            raise BridgeError("标准 A2A 伙伴须使用其独立接入入口")
+        ref = ref_dict(peer)
+        return {**peer, "software": "a2a", "host_software": ref["software"],
+                "local_a2a": True, "native_chat": True, "url": tailnet_url(local, ref["device_id"])}
     if uses_upstream(local):
         base = local.get("network", {}).get("base_url", "")
         parsed = urlsplit(base)
@@ -122,6 +139,14 @@ def validate_external_peer(peer):
 def validate_central(local, peer):
     if enabled(local) and peer.get("native_chat") is True:
         ref_dict(peer)
+        if local.get("network", {}).get("mode") == "tailnet":
+            from tailnet_client import backend_for_url
+            url = peer.get("url", "")
+            parsed = urlsplit(url)
+            if not peer.get("local_a2a") or parsed.path != "/native/v2" or parsed.query or parsed.fragment:
+                raise BridgeError("拒绝绕过私网原聊天后台的地址")
+            backend_for_url(local, url)
+            return
         if not peer.get("local_a2a") or peer.get("url", "").rstrip("/") != native_url(local):
             raise BridgeError("拒绝绕过已配对原聊天后台的地址")
         return
@@ -164,6 +189,32 @@ def native_request(local, peers, origin, path, payload):
     """Bounded read-only discovery through the already paired device channel."""
     if not enabled(local) or path not in {"/collaboration/chats/find", "/collaboration/capabilities"}:
         raise BridgeError("当前后台尚未启用原生聊天查询协议")
+    if local.get("network", {}).get("mode") == "tailnet":
+        from tailnet_client import backend_for_url, native_url as tailnet_url, transport_for
+        import httpx
+        url = tailnet_url(local, payload["device_id"])
+        base = url.rsplit("/native/v2", 1)[0]
+        route = backend_for_url(local, url)
+        token = source_token(local, peers, origin, destination=url)
+        headers = {"Accept": "application/json", **source_headers(local, origin)}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        options = {"transport": transport_for(route, sync=True)} if route else {}
+        try:
+            with httpx.Client(trust_env=False, follow_redirects=False, timeout=60, **options) as client:
+                with client.stream("POST", base + path, headers=headers, json=payload) as response:
+                    response.raise_for_status()
+                    body = bytearray()
+                    for part in response.iter_bytes(chunk_size=16384):
+                        body.extend(part)
+                        if len(body) > 1024 * 1024:
+                            raise ValueError("directory size")
+            result = json.loads(body)
+            if not isinstance(result, dict):
+                raise ValueError("directory shape")
+            return result
+        except (httpx.HTTPError, OSError, ValueError) as error:
+            raise BridgeError("私网后台未确认软件的聊天目录或能力") from error
     token = source_token(local, peers, origin)
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
                "Accept": "application/json", **source_headers(local, origin)}

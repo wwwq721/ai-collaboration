@@ -468,6 +468,12 @@ class ResultWatcher:
         from a2a_client import query_receipt
         from collaboration_client import central_peer, source_token
         from chat_address import enabled, peer_from_ref
+        if self.local.get("network", {}).get("mode") == "tailnet" and job["peer"].get("native_chat") is True:
+            from tailnet_client import prepare
+            local = await asyncio.to_thread(prepare, dict(self.local))
+            peer = job["peer"]
+            token = source_token(local, self.peers, job["origin"], destination=peer["url"])
+            return await query_receipt({"local": local, "peer": peer, "token": token}, job)
         if enabled(self.local) and job["peer"].get("native_chat") is True:
             # The saved identity is the immutable target of this send. Never
             # re-resolve it through the receiver's startup alias snapshot.

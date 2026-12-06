@@ -73,11 +73,12 @@ class CallContext(ServerCallContextBuilder):
 
 
 class BearerAccess:
-    def __init__(self, app, tokens, limits, *, bridge=None, legacy_local_only=False, device_tokens=None):
+    def __init__(self, app, tokens, limits, *, bridge=None, legacy_local_only=False, device_tokens=None, tailnet=None):
         self.app, self.tokens, self.limits = app, tokens, limits
         self.bridge = bridge
         self.legacy_local_only = legacy_local_only
         self.device_tokens = device_tokens
+        self.tailnet = tailnet
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -98,47 +99,62 @@ class BearerAccess:
         device_credentials = (("device:" + device, token) for device, token in devices.items())
         for name, token in chain(self.tokens.items(), device_credentials):
             if hmac.compare_digest(presented, b"Bearer " + token.encode("utf-8")):
-                # Legacy local task callers have no original-chat identity. Keep
-                # that compatibility narrow; neither metadata nor proxy headers
-                # can turn a remote/device caller into a bound conversation.
-                try:
-                    host = urlsplit("http://" + headers.get(b"host", b"").decode("latin1")).hostname
-                except ValueError:
-                    host = None
-                direct_loopback = (scope.get("client") and scope["client"][0] in {"127.0.0.1", "::1"}
-                                   and host in {"127.0.0.1", "::1"}
-                                   and not any(k == b"forwarded" or k.startswith(b"x-forwarded-") for k in headers))
-                scope["no_bridge_legacy_write_allowed"] = bool(
-                    self.bridge is None and self.legacy_local_only
-                    and not name.startswith(("device:", "chat:", "origin:")) and direct_loopback)
-                scope["bridge_principal"] = name
-                caller, card_caller = name, name
-                owner_path = (path.startswith("/agents/") or path == NATIVE_PATH
-                              or path.startswith(NATIVE_PATH + "/") or path == "/collaboration/reply"
-                              or path.startswith("/collaboration/receipts/"))
-                source_path = (owner_path or path in {"/collaboration/chats/find", "/collaboration/capabilities", "/collaboration/interfaces"}
-                               or path.startswith("/devices/") and path.endswith(("/reply", "/notification")))
-                if self.bridge and (source_path or origin_key in headers):
-                    from managed_bridge import owner_of
-                    origin = headers[origin_key].decode("latin1") if origin_key in headers else None
-                    peer = self.bridge.source(name, origin, direct_loopback=bool(direct_loopback))
-                    if peer is None:
-                        return await JSONResponse({"error": "unbound_chat"}, 403)(scope, receive, send)
-                    scope["collaboration_source"] = peer
-                    if owner_path:
-                        caller = owner_of(peer)
-                    if peer["device_id"] == self.bridge.local["device_id"]:
-                        card_caller = "local"
-                scope["a2a_caller"] = caller
-                marker = request_caller.set(card_caller)
-                try:
-                    return await self.forward(scope, receive, send)
-                finally:
-                    request_caller.reset(marker)
+                return await self.admit(scope, receive, send, headers, name)
+        if self.tailnet and not presented and self.tailnet_path(path):
+            hosts = [value for key, value in scope["headers"] if key == b"host"]
+            if len(hosts) == 1:
+                device = await asyncio.to_thread(self.tailnet.authenticate, scope.get("client"), hosts[0].decode("latin1"))
+                if device:
+                    scope["tailnet_device"] = device
+                    return await self.admit(scope, receive, send, headers, "device:" + device)
         if scope["path"] == "/health" and scope.get("method") in {"GET", "HEAD"}:
             return await self.app(scope, receive, send)
-        response = JSONResponse({"error": "unauthorized"}, 401)
-        await response(scope, receive, send)
+        await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+
+    @staticmethod
+    def tailnet_path(path):
+        return (path in {"/collaboration/tailnet", "/collaboration/chats/find", "/collaboration/capabilities",
+                         "/collaboration/interfaces", NATIVE_PATH}
+                or path.startswith((NATIVE_PATH + "/", "/collaboration/receipts/"))
+                or path.startswith("/devices/") and path.endswith(("/next", "/ack", "/authorize", "/control/result")))
+
+    async def admit(self, scope, receive, send, headers, name):
+        try:
+            host = urlsplit("http://" + headers.get(b"host", b"").decode("latin1")).hostname
+        except ValueError:
+            host = None
+        direct_loopback = (scope.get("client") and scope["client"][0] in {"127.0.0.1", "::1"}
+                           and host in {"127.0.0.1", "::1"}
+                           and not any(k == b"forwarded" or k.startswith(b"x-forwarded-") for k in headers))
+        scope["no_bridge_legacy_write_allowed"] = bool(
+            self.bridge is None and self.legacy_local_only
+            and not name.startswith(("device:", "chat:", "origin:")) and direct_loopback)
+        scope["bridge_principal"] = name
+        caller, card_caller = name, name
+        path = scope["path"]
+        owner_path = (path.startswith("/agents/") or path == NATIVE_PATH
+                      or path.startswith(NATIVE_PATH + "/") or path == "/collaboration/reply"
+                      or path.startswith("/collaboration/receipts/"))
+        source_path = (owner_path or path in {"/collaboration/chats/find", "/collaboration/capabilities", "/collaboration/interfaces"}
+                       or path.startswith("/devices/") and path.endswith(("/reply", "/notification")))
+        origin_key = ORIGIN_HEADER.lower().encode("ascii")
+        if self.bridge and (source_path or origin_key in headers):
+            from managed_bridge import owner_of
+            origin = headers[origin_key].decode("latin1") if origin_key in headers else None
+            peer = self.bridge.source(name, origin, direct_loopback=bool(direct_loopback))
+            if peer is None:
+                return await JSONResponse({"error": "unbound_chat"}, 403)(scope, receive, send)
+            scope["collaboration_source"] = peer
+            if owner_path:
+                caller = owner_of(peer)
+            if peer["device_id"] == self.bridge.local["device_id"] and not scope.get("tailnet_device"):
+                card_caller = "local"
+        scope["a2a_caller"] = caller
+        marker = request_caller.set(card_caller)
+        try:
+            return await self.forward(scope, receive, send)
+        finally:
+            request_caller.reset(marker)
 
     async def forward(self, scope, receive, send):
         if scope.get("method") != "POST":
@@ -533,6 +549,8 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         raise ValueError("设备和原聊天身份使用保留前缀")
     managed = config.get("managed_ui") is True
     native_protocol = native_enabled(local)
+    from tailnet import Authority, enabled as tailnet_enabled
+    tailnet = Authority(local) if native_protocol and tailnet_enabled(local) else None
     codex_server = None
     if native_protocol and deliver is native_deliver and local.get("platform") != "minis":
         from codex_ipc import CodexAppServer
@@ -542,13 +560,13 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         tokens.update({"chat:" + alias: token for alias, token in config.get("chat_tokens", {}).items()})
     if any(not isinstance(v, str) or len(v) < 32 for v in tokens.values()) or len(set(tokens.values())) != len(tokens):
         raise ValueError("A2A 访问令牌未配置")
-    current_devices = live_device_tokens(root, config, frozenset(tokens.values()), refresh=native_protocol)
-    if not tokens and not config["device_tokens"]:
+    current_devices = (lambda: {}) if tailnet else live_device_tokens(root, config, frozenset(tokens.values()), refresh=native_protocol)
+    if not (tokens or tailnet or current_devices()):
         raise ValueError("A2A 访问令牌未配置")
     host, port = config.get("host", "127.0.0.1"), config.get("port", 8788)
     if host != "127.0.0.1":
         raise ValueError("服务保持本机监听；跨设备通过已配对的私网 HTTPS 代理")
-    public_base = config.get("public_base_url", "").rstrip("/")
+    public_base = tailnet.origin if tailnet else config.get("public_base_url", "").rstrip("/")
     if public_base:
         parsed = urlsplit(public_base)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
@@ -567,7 +585,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     devices = DeviceQueue(mailbox)
     from access_policy import Policy
     from managed_bridge import ManagedBridge
-    policy = Policy(root, local, peers)
+    policy = Policy(root, local, peers, known_device=tailnet.contains if tailnet else None)
     bridge = ManagedBridge(root, local, peers, policy, mailbox, instance) if managed or messages else None
     stores, routes, handlers = {}, [], []
     resumed_tasks, result_dispatches = set(), {}
@@ -721,7 +739,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         if not peer.get("enabled", True) or (not external and peer["software"] not in {"codex", "workbuddy", "minis", "dsh"}):
             continue
         remote = peer["device_id"] != local["device_id"]
-        if remote and not external and peer["device_id"] not in config["device_tokens"]:
+        if remote and not external and not policy.known_device(peer["device_id"]):
             continue
         name = peer["alias"]
         prefix = "/agents/" + name
@@ -998,6 +1016,16 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
             info.update(instance=instance, agents=list(stores), pid=os.getpid(), device_pairing_ready=native_protocol)
         return JSONResponse(info)
 
+    async def tailnet_peers(request):
+        caller = request.scope.get("tailnet_device")
+        if not tailnet or not caller:
+            return JSONResponse({"error": "private_connection_required"}, 403)
+        online = await asyncio.to_thread(devices.online_devices)
+        return JSONResponse({"device_id": local["device_id"], "alias": local.get("tailnet_alias", ""),
+                             "caller_device_id": caller, "protocol": 2,
+                             "receivers": tailnet.names(online)},
+                            headers={"Cache-Control": "no-store"})
+
     async def public_package(request):
         # The release builder includes public code only. No caller-supplied
         # filename, configuration, runtime database, or credential is served.
@@ -1018,13 +1046,14 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
 
     def authorized_device(request):
         device_id = request.path_params["device_id"]
-        return device_id if request.scope.get("a2a_caller") == "device:" + device_id and device_id in config["device_tokens"] else None
+        return device_id if request.scope.get("a2a_caller") == "device:" + device_id and policy.known_device(device_id) else None
 
     async def poll_device(request):
         device_id = authorized_device(request)
         if not device_id:
             return JSONResponse({"error": "forbidden"}, 403)
-        if bridge and request.query_params.get("policy") != "2":
+        if (bridge and request.query_params.get("policy") != "2"
+                or request.scope.get("tailnet_device") and request.query_params.get("native_chat_protocol") != "2"):
             return JSONResponse({"error": "update_receiver_before_delivery"}, 409)
         try:
             wait = float(request.query_params.get("wait", "25"))
@@ -1040,6 +1069,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                                                               or native_protocol and request.query_params.get("native_chat_protocol") == "2"),
                                              wait_capable=request.query_params.get("wait_delivery") == "1",
                                               status_query=request.query_params.get("status_query") == "1",
+                                              tailnet=bool(request.scope.get("tailnet_device")),
                                              **({"native_chat_protocol": 2} if native_protocol and request.query_params.get("native_chat_protocol") == "2" else {}))
             if result["state"] != "empty" or time.monotonic() >= until or await request.is_disconnected():
                 return JSONResponse(result, headers={"Cache-Control": "no-store"})
@@ -1070,7 +1100,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         device_id = authorized_device(request)
         if bridge and device_id is None:
             bound = request.scope.get("collaboration_source")
-            if bound and bound["device_id"] == request.path_params["device_id"] and bound["device_id"] in config["device_tokens"]:
+            if bound and bound["device_id"] == request.path_params["device_id"] and policy.known_device(bound["device_id"]):
                 device_id = bound["device_id"]
         if not device_id:
             return JSONResponse({"error": "forbidden"}, 403)
@@ -1117,6 +1147,9 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         return JSONResponse({"state": "accepted", "to": address})
 
     routes.append(Route("/health", health))
+    if tailnet:
+        from tailnet import PEERS_PATH
+        routes.append(Route(PEERS_PATH, tailnet_peers))
     routes.append(Route("/package", public_package, methods=["GET"]))
     routes.append(Route("/shutdown", stop, methods=["POST"]))
     routes.append(Route("/devices/{device_id}/next", poll_device, methods=["GET"]))
@@ -1132,7 +1165,8 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 delivery_id = data["delivery_id"]
                 if not isinstance(delivery_id, str) or not 0 < len(delivery_id) <= 128:
                     raise ValueError()
-                result = await asyncio.to_thread(devices.authorize, device_id, delivery_id, instance, bridge.decision)
+                result = await asyncio.to_thread(devices.authorize, device_id, delivery_id, instance, bridge.decision,
+                                                 tailnet=bool(request.scope.get("tailnet_device")))
             except (KeyError, TypeError, ValueError, BridgeError):
                 return JSONResponse({"error": "invalid_delivery"}, 400)
             return JSONResponse(result, 200 if result["allowed"] else 403, headers={"Cache-Control": "no-store"})
@@ -1160,7 +1194,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
 
         async def notification(request):
             source = request.scope.get("collaboration_source")
-            if not source or source["device_id"] != request.path_params["device_id"] or source["device_id"] not in config["device_tokens"]:
+            if not source or source["device_id"] != request.path_params["device_id"] or not policy.known_device(source["device_id"]):
                 return JSONResponse({"error": "forbidden"}, 403)
             try:
                 bridge.reported_notice(source, await request.json())
@@ -1181,7 +1215,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 raise ValueError()
             device_id, software = data["device_id"], data["software"]
             if (not isinstance(device_id, str) or not device_id
-                    or device_id != local["device_id"] and device_id not in config["device_tokens"]
+                    or device_id != local["device_id"] and not policy.known_device(device_id)
                     or not valid_native_software(software)):
                 raise ValueError()
             return device_id, software
@@ -1273,7 +1307,7 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
     app.state.policy, app.state.bridge = policy, bridge
     app.state.delivery_locks = delivery_locks
     return BearerAccess(app, tokens, mailbox.limits, bridge=bridge, legacy_local_only=not bool(public_base),
-                        device_tokens=current_devices)
+                        device_tokens=current_devices, tailnet=tailnet)
 
 
 def main():
@@ -1293,7 +1327,7 @@ def main():
     server = uvicorn.Server(uvicorn.Config(
         create_app(args.root, args.instance, shutdown=shutdown),
         host=local["a2a"].get("host", "127.0.0.1"), port=local["a2a"].get("port", 8788),
-        access_log=False, log_level="warning", log_config=None, timeout_graceful_shutdown=5,
+        access_log=False, proxy_headers=False, log_level="warning", log_config=None, timeout_graceful_shutdown=5,
     ))
     server.run()
 

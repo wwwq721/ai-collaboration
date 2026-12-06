@@ -42,6 +42,7 @@ SCRIPT_NAMES = frozenset({
     "chat_address.py", "host_registry.py", "dsh.py", "dsh_transport.py",
     "delivery_ticket.py", "device_queue.py", "device_receiver.py", "host_adapters.py", "managed_egress.py", "minis.py", "message_delivery.py",
     "network_transport.py", "receiver_manager.py", "receiver.sh", "result_watcher.py", "send.py",
+    "tailnet.py", "tailnet_client.py", "tailnet_receiver.py",
     "setup_mobile.py", "workbuddy.py", "workbuddy_sync.cjs", "manage_upgrade.py", "managed_setup.py", "managed_bridge.py"})
 PUBLIC = ROOT_PUBLIC | frozenset("scripts/" + name for name in SCRIPT_NAMES)
 BRIDGE_FILES = frozenset({
@@ -57,7 +58,7 @@ TEST_NAMES = frozenset({
     "test_send.py", "test_send_context.py", "test_dsh.py", "test_dsh_transport.py",
     "test_chat_address.py", "test_host_registry.py", "test_native_gateway.py", "test_native_client.py",
     "test_native_queue.py", "test_native_create_host.py", "test_native_create_gateway.py", "test_native_setup.py",
-    "test_setup_mobile.py", "test_workbuddy_managed.py"})
+    "test_setup_mobile.py", "test_tailnet.py", "test_workbuddy_managed.py"})
 TESTS = frozenset("tests/" + name for name in TEST_NAMES)
 MCP_FALLBACK = "references/mcp-fallback.zip"
 MCP_FALLBACK_MANIFEST = "mcp-fallback-manifest.json"

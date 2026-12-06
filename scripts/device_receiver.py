@@ -35,14 +35,19 @@ class _NoRedirect(HTTPRedirectHandler):
 
 class _PairedOpener:
     """urllib-shaped bounded responses using the shared strict TLS transport."""
-    def __init__(self, local):
+    def __init__(self, local, relay=None):
         self.local = local
+        self.relay = relay
 
     @contextmanager
     def open(self, request, timeout=35):
         import httpx
         from network_transport import build_sync_http_options
-        options = build_sync_http_options(self.local)
+        if self.relay:
+            from tailnet_client import transport_for
+            options = {"transport": transport_for(self.relay, sync=True)}
+        else:
+            options = build_sync_http_options(self.local)
         try:
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout, **options) as client:
                 with client.stream(request.get_method(), request.full_url,
@@ -186,7 +191,7 @@ def _is_running(root):
 
 class Receiver:
     def __init__(self, root=ROOT, local=None, peers=None, deliver=None, opener=None, clock=None,
-                 instance=None):
+                 instance=None, relay=None):
         self.root = Path(root)
         self.local = local if local is not None else _read_json(self.root / "local.json")
         from a2a_state import Limits
@@ -203,11 +208,15 @@ class Receiver:
         self.process_started_at = self.clock()
         self.last_successful_poll = None
         network = self.local.get("network", {})
-        self.base_url = network.get("base_url") if isinstance(network, dict) else None
-        self.token = network.get("token") if isinstance(network, dict) else None
-        if not self.local.get("device_id") or not _valid_base_url(self.base_url):
+        if not isinstance(network, dict):
+            raise BridgeError("设备接收配置格式不正确")
+        self.tailnet = network.get("mode") == "tailnet"
+        self.relay = relay["base_url"] if relay else ""
+        self.base_url = self.relay if self.tailnet else network.get("base_url")
+        self.token = None if self.tailnet else network.get("token")
+        if not self.local.get("device_id") or not self.tailnet and not _valid_base_url(self.base_url):
             raise BridgeError("设备接收配置缺少设备名称或安全服务地址")
-        if not isinstance(self.token, str) or not self.token:
+        if not self.tailnet and (not isinstance(self.token, str) or not self.token):
             raise BridgeError("设备接收配置缺少网络令牌")
         limits = self.local.get("a2a", {})
         self.max_text_bytes = limits.get("max_text_bytes", 65536) if isinstance(limits, dict) else 65536
@@ -215,7 +224,7 @@ class Receiver:
             self.max_text_bytes = 65536
         # Permit only an explicitly configured local proxy; TLS validation for
         # the HTTPS service remains urllib's default.
-        self.opener = network_opener(self.local, opener)
+        self.opener = opener if opener is not None else _PairedOpener(self.local, relay) if relay else network_opener(self.local)
         self.db_path = self.root / "runtime" / "device-receipts.db"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._last_maintenance = None
@@ -239,15 +248,22 @@ class Receiver:
                 ("mode", "TEXT NOT NULL DEFAULT 'legacy'"), ("receipt", "TEXT"),
                 ("ack_expired", "INTEGER NOT NULL DEFAULT 0"),
                 ("operation", "TEXT NOT NULL DEFAULT 'deliver'"),
+                ("relay", "TEXT NOT NULL DEFAULT ''"),
+                ("effect_key", "TEXT"),
+                ("effect_digest", "TEXT"),
             ):
                 if name not in columns:
                     db.execute("ALTER TABLE receipts ADD COLUMN " + name + " " + definition)
             db.execute("CREATE INDEX IF NOT EXISTS receipts_created ON receipts(created)")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS receipts_effect ON receipts(effect_key) WHERE effect_key IS NOT NULL")
             db.execute("""CREATE TABLE IF NOT EXISTS control_receipts (
                 control_id TEXT PRIMARY KEY, operation TEXT NOT NULL,
                 state TEXT NOT NULL, result TEXT, created REAL NOT NULL,
                 expires_at REAL NOT NULL, acked INTEGER NOT NULL DEFAULT 0
             )""")
+            controls = {row[1] for row in db.execute("PRAGMA table_info(control_receipts)")}
+            if "relay" not in controls:
+                db.execute("ALTER TABLE control_receipts ADD COLUMN relay TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def _db(self):
@@ -315,8 +331,12 @@ class Receiver:
                 pass
 
     def _request(self, method, path, payload=None, timeout=35):
+        if self.tailnet and not self.relay:
+            raise BridgeError("尚未发现在线的 Tailscale 协作后台")
         body = _json_bytes(payload) if payload is not None else None
-        headers = {"Authorization": "Bearer " + self.token, "Accept": "application/json"}
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
         if body is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
         request = Request(self.endpoint + path, data=body, headers=headers, method=method)
@@ -377,14 +397,15 @@ class Receiver:
             self.limits.check_storage(db, self.db_path.parent, stored_bytes(
                 delivery_id, delivery.get("reply_to"), delivery.get("peer"), delivery.get("conversation_id")))
             db.execute("""INSERT OR IGNORE INTO receipts(
-                delivery_id,state,created,updated,acked,reply_to,peer,conversation_id,expires_at,mode,operation
-            ) VALUES(?,?,?,?,0,?,?,?,?,?,?)""",
+                delivery_id,state,created,updated,acked,reply_to,peer,conversation_id,expires_at,mode,operation,relay
+            ) VALUES(?,?,?,?,0,?,?,?,?,?,?,?)""",
                        (delivery_id, state, now, now,
                         delivery.get("reply_to") if isinstance(delivery.get("reply_to"), str) else None,
                         delivery.get("peer") if isinstance(delivery.get("peer"), str) else None,
                         delivery.get("conversation_id") if isinstance(delivery.get("conversation_id"), str) else None,
                         expiry, "message" if delivery.get("mode") == "message" else "legacy",
-                        delivery.get("operation", "deliver") if isinstance(delivery.get("operation", "deliver"), str) else "invalid"))
+                        delivery.get("operation", "deliver") if isinstance(delivery.get("operation", "deliver"), str) else "invalid",
+                        self.relay))
             inserted = db.execute("SELECT changes()").fetchone()[0] == 1
             self.limits.check_storage(db, self.db_path.parent)
             return inserted
@@ -427,6 +448,28 @@ class Receiver:
             return await value
         return asyncio.run(finish())
 
+    def _native_permission(self, peer, delivery):
+        from chat_address import ref_dict
+        try:
+            permission = self._request("POST", "/authorize", {"delivery_id": delivery["delivery_id"]}, timeout=15)
+        except BridgeError as error:
+            raise BridgeError("后台没有确认最终投递许可，未投递", "not_sent") from error
+        try:
+            if (permission.get("allowed") is not True
+                    or ref_dict(permission.get("source_ref")) != ref_dict(delivery["source_ref"])
+                    or ref_dict(permission.get("target_ref")) != ref_dict(delivery["target_ref"])
+                    or permission.get("operation", "deliver") != delivery.get("operation", "deliver")
+                    or type(permission.get("wait_idle", 0)) is not int
+                    or permission.get("wait_idle", 0) != delivery.get("wait_idle", 0)
+                    or self.tailnet and permission.get("message_id") != delivery["message_id"]):
+                raise ValueError("authorized identity mismatch")
+            validated, error = self._validate({**delivery, "source_ref": permission["source_ref"],
+                                               "target_ref": permission["target_ref"]})
+            if error or ref_dict(validated[0]) != ref_dict(peer):
+                raise ValueError("authorized delivery mismatch")
+        except (ValueError, TypeError, KeyError, BridgeError) as error:
+            raise BridgeError("后台最终许可与来信来源或目标不符，未投递", "not_sent") from error
+
     def _invoke(self, peer, delivery):
         from delivery_ticket import managed
         if self.native_v2 and delivery.get("mode") == "message":
@@ -450,24 +493,7 @@ class Receiver:
                 if wait_seconds <= 0:
                     raise BridgeError("等待当前轮已超时，未投递")
                 self._resolve_result(wait_for_idle(peer["conversation_id"], wait_seconds))
-            try:
-                permission = self._request("POST", "/authorize", {"delivery_id": delivery["delivery_id"]}, timeout=15)
-            except BridgeError as error:
-                raise BridgeError("后台没有确认最终投递许可，未投递", "not_sent") from error
-            try:
-                if (permission.get("allowed") is not True
-                        or ref_dict(permission.get("source_ref")) != ref_dict(delivery["source_ref"])
-                        or ref_dict(permission.get("target_ref")) != ref_dict(delivery["target_ref"])
-                        or permission.get("operation", "deliver") != operation
-                        or type(permission.get("wait_idle", 0)) is not int
-                        or permission.get("wait_idle", 0) != wait_idle):
-                    raise ValueError("authorized identity mismatch")
-                validated, error = self._validate({**delivery, "source_ref": permission["source_ref"],
-                                                   "target_ref": permission["target_ref"]})
-                if error or ref_dict(validated[0]) != ref_dict(peer):
-                    raise ValueError("authorized delivery mismatch")
-            except (ValueError, TypeError, KeyError, BridgeError) as error:
-                raise BridgeError("后台最终许可与来信来源或目标不符，未投递", "not_sent") from error
+            self._native_permission(peer, delivery)
             if operation == "create_chat":
                 # A network authorization is not an opaque capability from a
                 # desktop's own local service. No adapter may silently replace
@@ -499,6 +525,8 @@ class Receiver:
 
     def _validate(self, delivery):
         if not isinstance(delivery, dict) or delivery.get("state") != "delivery":
+            return None, "not_sent"
+        if self.tailnet and delivery.get("mode") != "message":
             return None, "not_sent"
         delivery_id = delivery.get("delivery_id")
         try:
@@ -597,6 +625,48 @@ class Receiver:
             with self._processing_lock:
                 self._processing.discard(delivery_id)
 
+    def _claim_effect(self, delivery_id, item):
+        from hashlib import sha256
+        from chat_address import to_address
+        message_id = item.get("message_id")
+        if not isinstance(message_id, str) or not 0 < len(message_id) <= 128 or not message_id.isprintable():
+            raise BridgeError("私网来信缺少可核对的消息编号，未投递")
+        key = sha256(_json_bytes([to_address(item["source_ref"]), message_id])).hexdigest()
+        digest = sha256(_json_bytes([to_address(item["target_ref"]), item["message"]["message"],
+                                      item.get("operation", "deliver"), item.get("wait_idle", 0)])).hexdigest()
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT * FROM receipts WHERE effect_key=?", (key,)).fetchone()
+            if prior:
+                if prior["effect_digest"] != digest:
+                    raise BridgeError("相同消息编号的来源、目标或正文发生变化，未投递")
+                if prior["state"] != "not_sent":
+                    return dict(prior)
+                db.execute("UPDATE receipts SET effect_key=NULL WHERE delivery_id=?", (prior["delivery_id"],))
+            db.execute("UPDATE receipts SET effect_key=?,effect_digest=? WHERE delivery_id=?", (key, digest, delivery_id))
+        return None
+
+    def _deliver_once(self, delivery_id, peer, normalized):
+        if self.tailnet:
+            prior = self._claim_effect(delivery_id, normalized)
+            if prior:
+                # The relay still needs its own receipt authorization; the host
+                # operation belongs to the first delivery and is never replayed.
+                self._native_permission(peer, normalized)
+                return ("accepted" if prior["state"] == "accepted" else "uncertain", None,
+                        json.loads(prior["receipt"]) if prior["receipt"] else None)
+        result = self._invoke(peer, normalized)
+        state = "accepted" if isinstance(result, dict) and result.get("state") == "accepted" else "uncertain"
+        task_id = result.get("scheduled_task_id") if isinstance(result, dict) else None
+        if task_id is not None and (not isinstance(task_id, str) or len(task_id) > 200):
+            task_id = None
+        receipt = None
+        if normalized.get("mode") == "message":
+            from message_delivery import native_receipt
+            receipt = native_receipt(peer, result)
+            state = "accepted" if receipt["state"] in {"accepted", "queued"} else receipt["state"]
+        return state, task_id, receipt
+
     def _process(self, delivery):
         validated, error_state = self._validate(delivery)
         raw_id = delivery.get("delivery_id") if isinstance(delivery, dict) else None
@@ -606,6 +676,8 @@ class Receiver:
             return {"state": "not_sent"}
         old = self._receipt(delivery_id)
         if old:
+            if old["relay"] != self.relay:
+                return {"state": "not_sent"}
             state = "uncertain" if old["state"] == "dispatching" else old["state"]
             if state not in {"accepted", "uncertain", "not_sent"}:
                 state = "uncertain"
@@ -630,18 +702,7 @@ class Receiver:
         else:
             peer, normalized = validated
             try:
-                result = self._invoke(peer, normalized)
-                if not isinstance(result, dict) or result.get("state") != "accepted":
-                    state = "uncertain"
-                else:
-                    state = "accepted"
-                task_id = result.get("scheduled_task_id") if isinstance(result, dict) else None
-                if task_id is not None and (not isinstance(task_id, str) or len(task_id) > 200):
-                    task_id = None
-                if delivery.get("mode") == "message":
-                    from message_delivery import native_receipt
-                    receipt = native_receipt(peer, result)
-                    state = "accepted" if receipt["state"] in {"accepted", "queued"} else receipt["state"]
+                state, task_id, receipt = self._deliver_once(delivery_id, peer, normalized)
             except BridgeError as error:
                 state = error.state if error.state in {"accepted", "uncertain", "not_sent"} else "uncertain"
                 task_id = None
@@ -705,7 +766,7 @@ class Receiver:
             db.execute("BEGIN IMMEDIATE")
             old = db.execute("SELECT * FROM control_receipts WHERE control_id=?", (control_id,)).fetchone()
             if old:
-                if old["operation"] != operation:
+                if old["operation"] != operation or old["relay"] != self.relay:
                     raise BridgeError("设备查询编号与原操作冲突")
                 result = json.loads(old["result"]) if old["result"] else {"state": "not_sent", "error": "设备查询曾中断，请重新查询"}
                 if old["acked"]:
@@ -715,8 +776,8 @@ class Receiver:
                                (_json_bytes(result).decode("utf8"), control_id))
             else:
                 self.limits.check_storage(db, self.db_path.parent, stored_bytes(control_id, operation))
-                db.execute("INSERT INTO control_receipts(control_id,operation,state,created,expires_at) "
-                           "VALUES(?,?,'dispatching',?,?)", (control_id, operation, self.clock(), expiry))
+                db.execute("INSERT INTO control_receipts(control_id,operation,state,created,expires_at,relay) "
+                           "VALUES(?,?,'dispatching',?,?,?)", (control_id, operation, self.clock(), expiry, self.relay))
                 self.limits.check_storage(db, self.db_path.parent)
                 result = None
         if result is None:
@@ -771,7 +832,8 @@ class Receiver:
             with self._db() as db:
                 db.execute("DELETE FROM control_receipts WHERE expires_at<?", (self.clock() - 60,))
                 controls = [dict(row) for row in db.execute(
-                    "SELECT * FROM control_receipts WHERE acked=0 AND result IS NOT NULL AND expires_at>?", (self.clock(),))]
+                    "SELECT * FROM control_receipts WHERE relay=? AND acked=0 AND result IS NOT NULL AND expires_at>?",
+                    (self.relay, self.clock()))]
             for row in controls:
                 try:
                     self._control_ack(row["control_id"], row["operation"], json.loads(row["result"]))
@@ -788,9 +850,11 @@ class Receiver:
         with self._db() as db:
             db.execute("UPDATE receipts SET ack_expired=1 WHERE mode='message' AND acked=0 AND ack_expired=0 "
                        "AND max(created,coalesce(expires_at,created))+?<=?", (server_ttl, now))
-            pending = [dict(row) for row in db.execute("SELECT * FROM receipts WHERE acked=0 AND ack_expired=0")]
+            pending = [dict(row) for row in db.execute("SELECT * FROM receipts WHERE relay=? AND acked=0 AND ack_expired=0",
+                                                       (self.relay,))]
             cleanup = [dict(row) for row in db.execute(
-                "SELECT * FROM receipts WHERE state='accepted' AND scheduled_task_id IS NOT NULL AND cleanup_done=0")]
+                "SELECT * FROM receipts WHERE relay=? AND state='accepted' AND scheduled_task_id IS NOT NULL AND cleanup_done=0",
+                (self.relay,))]
         acked = 0
         for row in pending:
             with self._processing_lock:
@@ -827,10 +891,14 @@ class Receiver:
         return {"state": "maintained", "acks": acked, "cleanups": removed}
 
     def run_once(self, wait=25):
+        if self.tailnet and not self.relay:
+            from tailnet_receiver import receive
+            return receive(self, once=True)
         self.maintenance()
         delivery = self.poll(wait)
         self.last_successful_poll = self.clock()
-        self.write_health()
+        if not self.tailnet:
+            self.write_health()
         if delivery.get("state") == "empty":
             return {"state": "empty"}
         result = self.process_control(delivery) if delivery.get("state") == "control" else self.process(delivery)
@@ -838,6 +906,9 @@ class Receiver:
         return result
 
     def run(self, wait=25, stop=None):
+        if self.tailnet and not self.relay:
+            from tailnet_receiver import receive
+            return receive(self, stop=stop)
         if self.native_v2:
             return self._run_parallel(wait, stop)
         while stop is None or not stop():
