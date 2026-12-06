@@ -10,12 +10,75 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const name = 'ai-collaboration-dsh-bridge'
 
 const PROTOCOL = 1
 const VERSION = '2026.12.6-dsh-bridge'
 const MAX_BODY = 65536
+const SKILL_NAME = 'ai-collaboration'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+
+/**
+ * The package root is the directory holding both `scripts/send.py` and
+ * `SKILL.md`. A linked install sits inside the checkout, so its parent is the
+ * root; a copied install has no package around it and yields null.
+ */
+function packageRoot() {
+  for (const base of [HERE, fs.realpathSync.native(HERE)]) {
+    const root = path.dirname(base)
+    if (fs.existsSync(path.join(root, 'scripts', 'send.py'))
+      && fs.existsSync(path.join(root, 'SKILL.md'))) return root
+  }
+  return null
+}
+
+function skillContent(root) {
+  let text
+  try {
+    text = fs.readFileSync(path.join(HERE, 'skill', 'SKILL.md'), 'utf8')
+  } catch (error) {
+    console.warn('[ai-collaboration-bridge] skill document unavailable:', error?.code ?? 'error')
+    return null
+  }
+  return text.split('{{package_root}}').join(root ?? '未知，先向用户确认 send.ps1 所在目录')
+}
+
+/**
+ * Register the outbound half of the collaboration as a runtime skill, so every
+ * DSH Agent sees how to address and send a message without the user restating
+ * it. The bridge keeps working when the skills service is absent.
+ */
+function registerSkill(ctx) {
+  let skills
+  try {
+    skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined
+  } catch {
+    skills = undefined
+  }
+  if (skills === undefined || typeof skills.register !== 'function') {
+    console.warn('[ai-collaboration-bridge] skills service unavailable; skill not registered')
+    return
+  }
+  const content = skillContent(packageRoot())
+  if (content === null) return
+  const definition = {
+    name: SKILL_NAME,
+    description: '用本机协作包给另一台设备或另一个软件的原聊天发信，并判读回执。',
+    whenToUse: '要联系别的电脑或别的软件里的 AI（Codex、WorkBuddy、Minis、DSH），'
+      + '或收到以【A2A 来信】开头的消息需要回信时。',
+    source: 'runtime',
+    invocation: { modelInvocable: true, userInvocable: true },
+    content,
+  }
+  try {
+    if (typeof ctx.effect === 'function') ctx.effect(() => skills.register(definition))
+    else skills.register(definition)
+  } catch (error) {
+    console.warn('[ai-collaboration-bridge] skill not registered:', error?.code ?? 'error')
+  }
+}
 
 function expand(value, fallback) {
   if (typeof value !== 'string' || value === '') return fallback
@@ -173,6 +236,7 @@ function errorStatus(error) {
 
 export function apply(ctx, rawConfig) {
   const config = defaults(rawConfig)
+  registerSkill(ctx)
   let token
   try {
     token = loadToken(config.tokenFile)

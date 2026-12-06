@@ -1,0 +1,68 @@
+# AI 协作：给别的设备和软件的原聊天发信
+
+用本机协作包，把一条消息发进另一台设备、另一个软件里已经存在的原聊天，并核对它是否真的落到对方聊天里。
+
+包目录：`{{package_root}}`
+
+## 什么时候用
+
+- 需要请另一台电脑上的 AI 干活或问它问题：Codex、WorkBuddy、Minis，或那台机器上的 DSH。
+- 收到以 `【A2A 来信，来自 …】` 开头的消息，要回信。
+- 需要确认刚才那条消息到没到。
+
+## 目标地址
+
+完整地址固定三段：`chat://设备编号/软件/原聊天编号`。
+
+- 设备编号：`ts-` 开头的私网设备号，也可以是设备别名；
+- 软件：`codex`、`workbuddy`、`dsh`、`minis`；
+- 原聊天编号：对方软件里的会话 id。
+
+也可以写简称，交给目录去解析（只有唯一命中才会发）：
+
+- `本机/dsh/会话标题`、`pc-main/codex/会话标题`、`codex/会话标题`；
+- 新聊天：`new:pc-main/codex`、`new:本机/workbuddy`。DSH 侧不支持新建，只能投已有会话。
+
+## 先看有哪些设备和软件
+
+~~~powershell
+$pkg = '{{package_root}}'
+& "$pkg\.a2a-env\Scripts\python.exe" -X utf8 -B "$pkg\scripts\send.py" --list
+~~~
+
+输出每台设备的设备编号、别名和 `software`。目标软件不在清单里就不要发。
+
+## 发信
+
+~~~powershell
+& "$pkg\.a2a-env\Scripts\python.exe" -X utf8 -B "$pkg\scripts\send.py" "chat://ts-xxxx/codex/<会话编号>" "<正文>" --debug --wait-idle 60
+~~~
+
+- `--wait-idle N`：对方原聊天正在跑时最多等 N 秒空闲再投；批量或忙时用，平时可以不给。
+- `--file <路径>`：把发件端的 UTF-8 文件当正文发过去，正文里就不用贴文件内容。
+- 命令打印一行 JSON：`{"state": "...", "message_id": "...", "stage": "..."}`。
+
+## 判读回执
+
+~~~powershell
+& "$pkg\.a2a-env\Scripts\python.exe" -X utf8 -B "$pkg\scripts\send.py" --status --message-id <消息编号>
+~~~
+
+| state | 含义 | 处理 |
+| --- | --- | --- |
+| `accepted` | 已进入对方原聊天，`stage: native_host` 表示对方宿主接纳 | 完成 |
+| `queued` | 对方在忙，消息排在队列里 | 稍后再查 |
+| `waiting` / `relay` | 还在路上 | 过一会儿再查 |
+| `not_sent` | 没有发出去 | 核对目标后重发 |
+| `uncertain` | 结果不明 | 先看对方聊天，别盲目重发 |
+
+## 收到来信怎么回
+
+来信正文末尾会写“回信给 chat://…”。把那个地址原样当目标，正文写回复，用法与发信相同。
+
+## 边界
+
+- 只投文本；不读取、不修改对方的会话内容。
+- DSH 侧只能投已有会话，不创建新会话。
+- 桥地址和令牌在 `%LOCALAPPDATA%\ai-collaboration\`，不要打印、不要提交。
+- 跨设备用完整地址或 `new:` 最稳；按标题找对方聊天依赖对方的目录接口，可能不可用。
