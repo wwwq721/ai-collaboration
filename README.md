@@ -9,7 +9,11 @@
 
 当前源码版本为 **2026.12.06-tailnet-discovery**。各设备通过同一 Tailscale 私网发现其他在线设备和软件，只登记本机软件。每台电脑运行自己的后台，Minis 从可达的电脑后台收信。[电脑与 Minis 接入步骤](程序修改说明.md#tailscale-私网接入)
 
-运行 DSH 的设备启用随包插件后即可接入已有原聊天。[DSH 收件步骤](程序修改说明.md#dsh-收件) · [DSH 侧从零接入](dsh-bridge/docs/INSTALL.md)
+运行 DSH 的设备启用随包插件后即可接入已有原聊天。DSH 内容分三处，按需要进去：
+
+- 安装、最小配置、验收与常见失败：[`dsh-bridge/docs/INSTALL.md`](dsh-bridge/docs/INSTALL.md)
+- 协作包侧的收发、回执与排查：[`程序修改说明.md` 的“DSH 收件”一节](程序修改说明.md#dsh-收件)
+- 桥的接口、协议与边界：[`dsh-bridge/docs/DETAIL.md`](dsh-bridge/docs/DETAIL.md)
 
 用 `new:设备/codex` 发首条消息，再用回执地址续聊。已接入软件可直接使用原聊天地址。[各软件的能力](程序修改说明.md#寻址与软件边界)
 

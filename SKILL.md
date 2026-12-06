@@ -29,7 +29,7 @@ sh send.sh "目标对话" "正文"
 
 Minis 收件需要本机收件器在线。首次启用或收件器已停时，在包目录运行 `sh scripts/receiver.sh start`。
 
-DSH 通过本机启用的协作插件在已有原聊天收信。 [DSH 接入步骤](程序修改说明.md#dsh-收件) · [DSH 侧从零接入](dsh-bridge/docs/INSTALL.md)
+DSH 通过本机启用的协作插件在已有原聊天收信。DSH 内容按需要进去：安装与最低配置看 `dsh-bridge/docs/INSTALL.md`（[打开](dsh-bridge/docs/INSTALL.md)）；协作包侧的收发、回执与排查看 `程序修改说明.md` 的“DSH 收件”一节（[打开](程序修改说明.md#dsh-收件)）；桥的接口与边界看 `dsh-bridge/docs/DETAIL.md`（[打开](dsh-bridge/docs/DETAIL.md)）。
 
 ## 按需查阅
 
