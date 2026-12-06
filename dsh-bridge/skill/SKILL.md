@@ -40,7 +40,7 @@ $pkg = '{{package_root}}'
 & "$pkg\.a2a-env\Scripts\python.exe" -X utf8 -B "$pkg\scripts\send.py" "chat://ts-xxxx/codex/<会话编号>" "<正文>" --debug --wait-idle 60
 ~~~
 
-- `--wait-idle N`：默认会先等目标原聊天空闲（本机配置没改时是 300 秒），等不到就 `not_sent`。目标正在跑、你想让它排队时传 `--wait-idle 0`，DSH 会把它放进宿主队列并立刻回 `queued`。
+- `--wait-idle N`：默认先等目标原聊天空闲（本机配置没改时 300 秒），等不到就 `not_sent`。目标正在跑、不想等时传 `--wait-idle 0`；消息会进 DSH 宿主队列，但后台对“忙时投递”还会再核一次投递许可，回执可能仍写 `not_sent`。**回执 `not_sent` 不代表没到**：先看目标聊天，再决定要不要重发。
 - `--file <路径>`：把发件端的 UTF-8 文件当正文发过去，正文里就不用贴文件内容。
 - 命令打印一行 JSON：`{"state": "...", "message_id": "...", "stage": "..."}`。
 
