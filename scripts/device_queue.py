@@ -173,6 +173,13 @@ class DeviceQueue:
             row = db.execute("SELECT native_chat_protocol FROM device_protocols WHERE device_id=?", (device_id,)).fetchone()
             return row[0] if row else None
 
+    def online_devices(self):
+        with self.mailbox.connect() as db:
+            return [row[0] for row in db.execute(
+                "SELECT device_id FROM device_protocols WHERE native_chat_protocol=2 AND updated>=? ORDER BY device_id",
+                (time.time() - 90,),
+            )]
+
     async def control(self, device_id, operation, data, timeout=30):
         if (not self.mailbox.limits.native_v2 or not isinstance(device_id, str) or not 0 < len(device_id) <= 200
                 or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
@@ -290,7 +297,7 @@ class DeviceQueue:
             self.mailbox.limits.check_storage(db, self.mailbox.path.parent)
 
     def next(self, device_id, now=None, *, can_offer=None, message_capable=False, native_chat_protocol=None,
-              wait_capable=False, status_query=False):
+              wait_capable=False, status_query=False, tailnet=False):
         now = time.time() if now is None else now
         with self.mailbox.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -357,6 +364,8 @@ class DeviceQueue:
                         result["target_ref"] = json.loads(task["target_ref"])
                         if self.mailbox.limits.native_v2:
                             result["operation"] = task["operation"]
+                            if tailnet:
+                                result["message_id"] = task["message_id"]
                     else:
                         result.pop("mode")
                     return result
@@ -365,7 +374,7 @@ class DeviceQueue:
                 db.execute("UPDATE device_deliveries SET state='not_sent',text=NULL,finished=? WHERE delivery_id=?",
                            (now, row["delivery_id"]))
 
-    def authorize(self, device_id, delivery_id, instance, decide):
+    def authorize(self, device_id, delivery_id, instance, decide, *, tailnet=False):
         """Final permission decision, once, immediately before the receiver calls its host."""
         now = time.time()
         with self.mailbox.connect() as db:
@@ -389,6 +398,8 @@ class DeviceQueue:
                 result.update(source_ref=json.loads(row["source_ref"]) if row["source_ref"] else None,
                               target_ref=json.loads(row["target_ref"]) if row["target_ref"] else None,
                               operation=row["operation"])
+                if tailnet:
+                    result["message_id"] = row["message_id"]
                 if row["operation"] == "create_chat":
                     result["create_marker"] = row["create_marker"]
                 if row["wait_idle"]:

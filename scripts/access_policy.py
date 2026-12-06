@@ -128,8 +128,12 @@ class Policy:
     The historical name is kept for existing delivery callers. The policy never
     opens the old UI/password files or reads legacy direction permission fields.
     """
-    def __init__(self, root, local, peers):
+    def __init__(self, root, local, peers, known_device=None):
         self.local, self.peers = local, peers
+        self.known_device = known_device if known_device is not None else self._paired_device
+
+    def _paired_device(self, device_id):
+        return device_id in self.local.get("a2a", {}).get("device_tokens", {})
 
     def native_ready(self, peer):
         """Trust a paired device's native address, not an arbitrary connector.
@@ -149,7 +153,7 @@ class Policy:
         local_target = ref[0] == self.local.get("device_id")
         if local_target and ref[1] not in NATIVE_SOFTWARE:
             return False
-        if not local_target and ref[0] not in self.local.get("a2a", {}).get("device_tokens", {}):
+        if not local_target and not self.known_device(ref[0]):
             return False
         if isinstance(peer, dict) and peer.get("transport") not in (None, "native"):
             return False

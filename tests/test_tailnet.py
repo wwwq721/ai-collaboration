@@ -1,0 +1,169 @@
+import json
+import platform
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from a2a_server import create_app
+from chat_address import ORIGIN_HEADER, to_address
+from device_receiver import Receiver
+from managed_setup import enable_tailnet
+from send import BridgeError, resolve_target
+from tailnet import Authority, PEERS_PATH
+from tailnet_client import backend_for, discover, resolve_device
+
+
+BASE = "https://desk.demo.ts.net:18444"
+ADDRESS = ("127.0.0.1", 31120)
+
+
+def state():
+    return {"BackendState": "Running", "Self": {"ID": "nDesk", "DNSName": "desk.demo.ts.net."}, "Peer": {
+        "phone": {"ID": "nPhone", "DNSName": "phone.demo.ts.net.", "Online": True},
+        "other": {"ID": "nOther", "DNSName": "other.demo.ts.net.", "Online": True},
+        "external": {"ID": "nShared", "DNSName": "foreign.other.ts.net.", "Online": True},
+    }}
+
+
+def ref(device, software, chat):
+    return {"device_id": device, "software": software, "conversation_id": chat}
+
+
+def settings():
+    return {"machine_name": platform.node(), "device_id": "ts-nDesk",
+            "network": {"mode": "tailnet"}, "a2a": {"native_chat_protocol": 2, "tokens": {}}}
+
+
+def write_config(root, local):
+    (root / "local.json").write_text(json.dumps(local), encoding="utf8")
+    (root / "peers.json").write_text('{"version":1,"peers":{}}', encoding="utf8")
+
+
+def fake_authority(local):
+    def lookup(socket):
+        if socket != f"{ADDRESS[0]}:{ADDRESS[1]}":
+            raise BridgeError("no mapped connection")
+        return {"Node": {"StableID": "nPhone", "Name": "phone.demo.ts.net."}}
+
+    return Authority(local, reader=state, resolver=lookup)
+
+
+class TailnetIdentity(unittest.TestCase):
+    def test_requires_registered_socket_and_own_hostname(self):
+        authority = fake_authority(settings())
+        self.assertEqual(authority.authenticate(ADDRESS, "desk.demo.ts.net:18444"), "ts-nPhone")
+        self.assertIsNone(authority.authenticate(("127.0.0.1", 31121), "desk.demo.ts.net:18444"))
+        self.assertIsNone(authority.authenticate(ADDRESS, "other.demo.ts.net:18444"))
+        self.assertFalse(authority.contains("ts-nShared"))
+
+    def test_membership_refresh_removes_departed_device(self):
+        now = [0]
+        snapshot = state()
+        authority = Authority(settings(), reader=lambda: snapshot, clock=lambda: now[0], resolver=lambda _: {
+            "Node": {"StableID": "nPhone", "Name": "phone.demo.ts.net."}})
+        self.assertEqual(authority.authenticate(ADDRESS, "desk.demo.ts.net:18444"), "ts-nPhone")
+        del snapshot["Peer"]["phone"]
+        now[0] = 6
+        self.assertIsNone(authority.authenticate(ADDRESS, "desk.demo.ts.net:18444"))
+
+    def test_setup_generates_own_id_and_keeps_verified_alias(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            local = settings()
+            local["device_id"], local["network"] = "known-computer", {}
+            local["a2a"]["port"] = 49185
+            write_config(root, local)
+            with patch("tailnet.read_status", side_effect=state):
+                result = enable_tailnet(root)
+                again = enable_tailnet(root)
+            stored = json.loads((root / "local.json").read_text(encoding="utf8"))
+            self.assertTrue(result["changed"])
+            self.assertFalse(again["changed"])
+            self.assertEqual(stored["device_id"], "ts-nDesk")
+            self.assertEqual(stored["tailnet_alias"], "known-computer")
+            self.assertEqual(stored["network"], {"mode": "tailnet", "tailnet_port": 18444})
+
+
+class TailnetRouting(unittest.TestCase):
+    def test_recipient_uses_its_backend_and_phone_uses_available_relay(self):
+        local = settings()
+        first = {"device_id": "ts-nOther", "caller": "ts-nDesk", "name": "other.demo.ts.net", "alias": "laptop",
+                 "base_url": "https://other.demo.ts.net:18444", "receivers": {"ts-nPhone": "phone.demo.ts.net"}}
+        second = {"device_id": "ts-nBackup", "caller": "ts-nDesk", "name": "backup.demo.ts.net", "alias": "backup",
+                  "base_url": "https://backup.demo.ts.net:18444", "receivers": {"ts-nPhone": "phone.demo.ts.net",
+                                                                                "ts-nOther": "other.demo.ts.net"}}
+        local["_tailnet_backends"] = discover(local, candidates=lambda _: [first, second], query=lambda entry: entry)
+        self.assertEqual(resolve_device(local, "laptop"), "ts-nOther")
+        self.assertEqual(resolve_device(local, "phone"), "ts-nPhone")
+        self.assertEqual(backend_for(local, "ts-nOther"), first)
+        self.assertEqual(backend_for(local, "ts-nPhone"), first)
+        local["_tailnet_backends"] = [second]
+        self.assertEqual(backend_for(local, "ts-nPhone"), second)
+        target = resolve_target(local, {}, to_address(ref("backup", "workbuddy", "existing")), None)
+        self.assertEqual(target["device_id"], "ts-nBackup")
+        self.assertEqual(target["conversation_id"], "existing")
+
+
+class TailnetGateway(unittest.IsolatedAsyncioTestCase):
+    async def test_matching_node_can_query_and_cannot_claim_another_device(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            write_config(root, settings())
+            with patch("tailnet.Authority", side_effect=fake_authority):
+                app = create_app(root, "tailnet-fixture", deliver=None)
+            async with app.app.router.lifespan_context(app.app):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app, client=ADDRESS), base_url=BASE) as client:
+                    hello = await client.get(PEERS_PATH)
+                    self.assertEqual(hello.status_code, 200)
+                    self.assertEqual(hello.json()["caller_device_id"], "ts-nPhone")
+                    impersonation = {ORIGIN_HEADER: to_address(ref("ts-nOther", "minis", "fake"))}
+                    denied = await client.post("/collaboration/chats/find", headers=impersonation, json={})
+                    self.assertEqual(denied.status_code, 403)
+                    denied = await client.get("/devices/ts-nOther/next?wait=0&policy=2")
+                    self.assertEqual(denied.status_code, 403)
+                    old = await client.get("/devices/ts-nPhone/next?wait=0&policy=2")
+                    self.assertEqual(old.status_code, 409)
+                    ok = await client.get("/devices/ts-nPhone/next?wait=0&policy=2&native_chat_protocol=2")
+                    self.assertEqual(ok.status_code, 200)
+                    hello = await client.get(PEERS_PATH)
+                    self.assertEqual(hello.json()["receivers"], {"ts-nPhone": "phone.demo.ts.net"})
+                plain = httpx.ASGITransport(app, client=("127.0.0.1", ADDRESS[1] + 1))
+                async with httpx.AsyncClient(transport=plain, base_url=BASE) as client:
+                    denied = await client.get(PEERS_PATH, headers={"X-Forwarded-For": "100.64.0.50"})
+                    self.assertEqual(denied.status_code, 401)
+
+
+class TailnetDelivery(unittest.TestCase):
+    def test_same_message_via_two_relays_calls_adapter_once(self):
+        source = ref("ts-nDesk", "codex", "source-chat")
+        target = ref("ts-nPhone", "minis", "target-chat")
+        local = {"device_id": "ts-nPhone", "platform": "minis",
+                 "network": {"mode": "tailnet", "native_chat_protocol": 2}}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first = Receiver(root, local=local, peers={}, relay={"base_url": BASE})
+            second = Receiver(root, local=local, peers={}, relay={"base_url": "https://other.demo.ts.net:18444"})
+            offer = {"state": "delivery", "message_id": "fixture-message", "mode": "message",
+                     "peer": to_address(target), "conversation_id": target["conversation_id"],
+                     "native_chat_protocol": 2, "expires_at": time.time()+60,
+                     "source_ref": source, "target_ref": target,
+                     "message": {"message": "one delivery", "source": "codex", "source_conversation": to_address(source)}}
+            result = {"state": "accepted", "receipt": {"state": "queued", "stage": "minis_scheduler", "native_id": "one"}}
+            with patch.object(first, "_invoke", return_value=result) as deliver, patch.object(first, "_ack"):
+                initial = first.process({**offer, "delivery_id": str(uuid.uuid4())})
+                self.assertEqual(initial["state"], "accepted")
+                deliver.assert_called_once()
+            with patch.object(second, "_invoke") as deliver, patch.object(second, "_native_permission") as authorize, patch.object(second, "_ack") as ack:
+                duplicate = second.process({**offer, "delivery_id": str(uuid.uuid4())})
+                self.assertEqual(duplicate["receipt"], initial["receipt"])
+                authorize.assert_called_once()
+                ack.assert_called_once()
+                deliver.assert_not_called()

@@ -33,14 +33,15 @@ def invoke(root, local, peer, mode, text="", source="", message_id=None, origin=
         from send import load_config
         from collaboration_client import source_token
         _, peers = load_config(root)
-        credentials = {"token": source_token(local, peers, origin)}
+        route = {"destination": peer["url"]} if local.get("network", {}).get("mode") == "tailnet" else {}
+        credentials = {"token": source_token(local, peers, origin, **route)}
     from device_receiver import proxy_url
     request = {
         "root": str(root), "peer": peer, "mode": mode, "text": text,
         "source": source, "message_id": message_id, "wait_idle": wait_idle,
         "token": credentials.get("token", ""),
         "timeout": peer.get("timeout", 180),
-        "proxy_url": None if local.get("network", {}).get("mode") == "paired_ip" else proxy_url(local),
+        "proxy_url": None if local.get("network", {}).get("mode") in {"paired_ip", "tailnet"} else proxy_url(local),
         "local": local, "origin": origin,
         "background": bool(origin and mode == "send"),
         "message_mode": bool(message_mode),

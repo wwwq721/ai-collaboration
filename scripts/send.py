@@ -138,8 +138,16 @@ def _target_scope(local, peers, scope):
 
 def resolve_target(local, peers, selector, sender):
     """Resolve titles once; clear addresses never need a directory lookup."""
+    tailnet = local.get("network", {}).get("mode") == "tailnet"
+    if tailnet:
+        from tailnet_client import resolve_device
     if selector.casefold() in peers or selector.startswith("chat://"):
-        return peer_at(peers, selector, local)
+        peer = peer_at(peers, selector, local)
+        if tailnet and peer.get("software") != "a2a" and peer.get("transport") != "a2a":
+            ref = ref_dict(peer)
+            ref["device_id"] = resolve_device(local, ref["device_id"])
+            return peer_from_ref(ref)
+        return peer
     if selector.startswith("new:"):
         scope = selector[len("new:"):]
         parts = scope.split("/")
@@ -151,6 +159,8 @@ def resolve_target(local, peers, selector, sender):
             software = software.casefold()
         else:
             raise TargetChoice("请将新建目标写成new:设备/软件", code="target_scope_required")
+        if tailnet:
+            device = resolve_device(local, device)
         from collaboration_client import native_request
         capabilities = native_request(local, peers, sender, "/collaboration/capabilities",
                                       {"device_id": device, "software": software})
@@ -176,6 +186,8 @@ def resolve_target(local, peers, selector, sender):
         raise TargetChoice("未知目标；请使用软件/聊天标题或明确原聊天地址", code="target_scope_required")
     if not query.strip():
         raise TargetChoice("请提供目标聊天标题", code="target_title_required")
+    if tailnet:
+        device = resolve_device(local, device)
     from collaboration_client import native_request
     result = native_request(local, peers, sender, "/collaboration/chats/find",
                             {"device_id": device, "software": software, "query": query})
@@ -579,15 +591,24 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
                      environ=context_environ if strict_context else os.environ)
     if request.get("software"):
         raise BridgeError("--software 仅用于依赖诊断，不能指定发件身份")
+    tailnet = local.get("network", {}).get("mode") == "tailnet" and mode in {"list", "send", "status"}
+    if tailnet:
+        from tailnet_client import prepare
+        prepare(local)
     if strict_context:
         bound_sender = resolve_sender()
         if bound_sender.get("verified") is not True:
             raise BridgeError("宿主当前原聊天尚未核验")
     if mode == "list":
-        return {"peers": [
+        result = {"peers": [
             {"name": peer["alias"], "software": peer["software"], "device": peer["device_id"]}
             for peer in peers.values() if peer.get("enabled", True) is True
         ]}
+        if tailnet:
+            from tailnet_client import device_names
+            result["devices"] = [{"device": key, "names": sorted(name for name in names if name and name != key)}
+                                 for key, names in device_names(local).items()]
+        return result
     alias = request.get("to")
     if alias is None and lookup_id is not None and native_v2(local):
         from result_watcher import PendingResults
