@@ -228,6 +228,25 @@ def resolve_target(local, peers, selector, sender, *, create_options=None):
     return peer_from_ref(next(iter(selected.values())))
 
 
+def _source_key(software):
+    """The environment field a host uses to name its own chat."""
+    return {"dsh": "A2A_SOURCE_CONVERSATION", "minis": "MINIS_CHAT_SESSION_ID",
+            "workbuddy": "CODEBUDDY_SESSION_ID", "codex": "CODEX_THREAD_ID"}.get(software, "DSH_SESSION_ID")
+
+
+def _other_spelling(environ, software, conversation):
+    """The same chat named the other way round, when there is one.
+
+    DSH registers some chats as `<uuid>` and others as `session-<uuid>`; a host
+    may hand its tool the spelling it happens to have. Only DSH is respelled.
+    """
+    if software != "dsh" or not isinstance(conversation, str) or not conversation:
+        return None
+    if conversation.startswith("session-"):
+        return conversation[len("session-"):] or None
+    return "session-" + conversation
+
+
 def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, root=None):
     if explicit:
         from delivery_ticket import managed
@@ -245,7 +264,28 @@ def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, roo
             raise BridgeError("未识别到唯一的实际宿主原聊天，拒绝猜测来源")
         software = contexts[0][0]
         from host_adapters import get_adapter
-        conversation = get_adapter(local, software, peers, root or ROOT).current_chat(environ)
+        adapter = get_adapter(local, software, peers, root or ROOT)
+        try:
+            conversation = adapter.current_chat(environ)
+        except BridgeError:
+            # Hosts register one chat under either spelling of its id, and the
+            # environment carries only one of them. Accept the other spelling
+            # when it names the same chat, instead of refusing to send at all.
+            conversation = None
+            for software_name, candidate in contexts:
+                if software_name != software:
+                    continue
+                alternate = _other_spelling(environ, software, candidate)
+                if alternate is None:
+                    continue
+                try:
+                    adapter.current_chat({**environ, _source_key(software): alternate})
+                except BridgeError:
+                    continue
+                conversation = alternate
+                break
+            if conversation is None:
+                raise
         ref = {"device_id": local["device_id"], "software": software, "conversation_id": conversation}
         matches = [p for p in peers.values() if _same_ref(p, ref)]
         source = matches[0] if len(matches) == 1 else peer_from_ref(ref)

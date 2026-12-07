@@ -170,6 +170,36 @@ class HostRegistryTests(unittest.TestCase):
                          ("fictional-pc", "fictional-host", "same-chat"))
         self.assertTrue(source["verified"])
 
+    def test_sender_tries_the_other_dsh_spelling_before_refusing(self):
+        # A host may register a chat under one spelling and hand its tool the
+        # other; refusing there would make every such chat unable to send.
+        local = {"device_id": "fictional-pc", "a2a": {"native_chat_protocol": 2}}
+        bare = "6d4ef0e5-dc9c-486e-af00-3ff69af1fb4f"
+        context = {"DSH_SESSION_ID": bare, "A2A_SOURCE_CONVERSATION": ""}
+        adapter = mock.Mock()
+
+        def current_chat(environ):
+            named = environ.get("A2A_SOURCE_CONVERSATION") or environ.get("DSH_SESSION_ID")
+            if not named.startswith("session-"):
+                raise BridgeError("DSH 原聊天不存在")
+            return named
+
+        adapter.current_chat.side_effect = current_chat
+        with mock.patch("host_adapters.get_adapter", return_value=adapter):
+            source = send.sender_at(local, {}, environ=context)
+        self.assertEqual(source["conversation_id"], "session-" + bare)
+        self.assertEqual(source["software"], "dsh")
+        self.assertTrue(source["verified"])
+
+    def test_sender_still_refuses_when_neither_spelling_is_registered(self):
+        local = {"device_id": "fictional-pc", "a2a": {"native_chat_protocol": 2}}
+        context = {"DSH_SESSION_ID": "fictional-absent-chat", "A2A_SOURCE_CONVERSATION": ""}
+        adapter = mock.Mock()
+        adapter.current_chat.side_effect = BridgeError("DSH 原聊天不存在")
+        with mock.patch("host_adapters.get_adapter", return_value=adapter):
+            with self.assertRaises(BridgeError):
+                send.sender_at(local, {}, environ=context)
+
 
 class SoftwarePathTests(unittest.TestCase):
     def setUp(self):
