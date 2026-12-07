@@ -188,9 +188,21 @@ class DSHAdapter:
             "find_chats_supported": True, "directory_fields": ["title", "id", "group"],
             "directory_complete": True, "create_chat_supported": installed,
             "create_chat_reason": None if installed else "需要已启用的本机 DSH 协作桥",
-            "create_options": {"workspace": "directory", "model": True} if self._cli() else {},
+            "create_options": self._create_options(),
             "wait_delivery": True,
         }
+
+    def _create_options(self):
+        """Declare what a sender may pick; directory names stay local choices."""
+        names = self.local.get("dsh_workspaces")
+        options = {}
+        if self._cli():
+            options = {"workspace": "directory", "model": True}
+        elif self.is_installed():
+            options = {"workspace": "directory"}
+        if isinstance(names, dict) and options:
+            options = {**options, "workspaces": sorted(name for name in names if isinstance(name, str))}
+        return options
 
     def current_chat(self, environ=None):
         environ = os.environ if environ is None else environ
@@ -306,11 +318,21 @@ class DSHAdapter:
             raise BridgeError("后台未许可该 DSH 新建请求")
         options = creation_options(claimed.get("create_options"), self.capabilities())
         features = health.get("features")
+        supports_create = isinstance(features, dict) and features.get("create") is True
         workspaces = self.local.get("dsh_workspaces")
         configured_default = isinstance(workspaces, dict) and "default" in workspaces
-        if (not options and not configured_default and isinstance(features, dict)
-                and features.get("create") is True):
-            result = await asyncio.to_thread(bridge.create, message_id, body, source or "A2A")
+        model = options.get("model")
+        executable = self._cli()
+        # The Host service can create the session itself, so a chosen directory
+        # needs no ACP command line; an available command line still wins when
+        # the caller asked for a directory or a model, because it verifies more.
+        if (supports_create and model is None
+                and (executable is None or not (options or configured_default))):
+            directory = None
+            if options.get("workspace") or configured_default:
+                directory = self._new_directory(options.get("workspace"))
+            result = await asyncio.to_thread(
+                bridge.create, message_id, body, source or "A2A", cwd=directory)
             state = result["state"]
             if state == "created":
                 receipt = {"state": "uncertain", "stage": "relay"}
@@ -318,8 +340,9 @@ class DSHAdapter:
                 receipt = {"state": state, "stage": "host_queue" if state == "queued" else "native_host",
                            "native_id": result.get("nativeId") or message_id}
             self._remember_path()
+            if directory is not None:
+                receipt = self._verified_directory(result["sessionId"], directory, receipt)
             return {"receipt": {**receipt, "created_conversation_id": result["sessionId"]}}
-        executable = self._cli()
         if not executable:
             raise BridgeError("DSH ACP 命令行未就绪，未建聊天")
         model = options.get("model")
@@ -344,6 +367,21 @@ class DSHAdapter:
         except (BridgeError, OSError, ValueError):
             receipt = {"state": "uncertain", "stage": "relay"}
         return {"receipt": {**receipt, "created_conversation_id": assigned}}
+
+    def _verified_directory(self, assigned, directory, receipt):
+        """Keep the receipt honest about where the desktop actually opened it."""
+        try:
+            session = self._bridge().session(assigned)
+            directory_listing = self._bridge().sessions()
+            matches = [item for item in directory_listing["chats"] if item.get("sessionId") == assigned]
+            native_cwd = matches[0].get("cwd") if len(matches) == 1 else None
+            if (session.get("sessionId") != assigned or session.get("exists") is not True
+                    or session.get("origin") == "subagent" or not isinstance(native_cwd, str)
+                    or Path(native_cwd).resolve() != Path(directory).resolve()):
+                raise BridgeError("DSH 桌面未核验新聊天的实际目录")
+        except (BridgeError, OSError, ValueError):
+            return {"state": "uncertain", "stage": "relay"}
+        return receipt
 
     def wait_for_idle(self, chat_id, seconds):
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:

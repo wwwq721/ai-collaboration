@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 export const name = 'ai-collaboration-dsh-bridge'
 
 const PROTOCOL = 1
-const VERSION = '2026.12.6-dsh-bridge'
+const VERSION = '2026.12.9-dsh-bridge'
 const MAX_BODY = 65536
 const SKILL_NAME = 'ai-collaboration'
 const HERE = path.dirname(fileURLToPath(import.meta.url))

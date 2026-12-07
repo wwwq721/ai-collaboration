@@ -79,6 +79,11 @@ def _command(*args):
         if not isinstance(data, dict):
             raise ValueError("invalid result")
         return data
+    except PermissionError:
+        # A confined command line cannot capture a child's pipes, so the
+        # Tailscale client is unreachable from inside such a session.
+        raise BridgeError("受限沙箱拿不到 Tailscale 客户端；在 DSH 里改用 a2a_send 工具"
+                          "（由宿主进程执行），不要为此放开会话权限") from None
     except (OSError, ValueError, subprocess.SubprocessError):
         raise BridgeError("本机后台无法查询 Tailscale 客户端") from None
 

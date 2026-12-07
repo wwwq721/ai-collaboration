@@ -16,12 +16,15 @@ from workbuddy import BridgeError
 
 
 class FakeTransport:
-    def __init__(self, sessions=None, state="accepted", running=False, fail=None):
+    def __init__(self, sessions=None, state="accepted", running=False, fail=None, *, create_feature=True):
         self.sessions_data = sessions or [{"sessionId": "session-a", "title": "甲", "running": running}]
         self.state = state
         self.running = running
         self.fail = fail
         self.sent = []
+        self.created = []
+        self.create_feature = create_feature
+        self.created_id = self.sessions_data[0]["sessionId"]
         self.set_running = None
 
     def session(self, session_id):
@@ -41,7 +44,13 @@ class FakeTransport:
         return {"chats": chats, "complete": True}
 
     def health(self):
-        return {"protocol": 1}
+        return {"protocol": 1, "features": {"create": self.create_feature}}
+
+    def create(self, message_id, text, source, cwd=None, agent_preset=None):
+        if self.fail is not None:
+            raise self.fail
+        self.created.append({"message_id": message_id, "text": text, "source": source, "cwd": cwd})
+        return {"sessionId": self.created_id, "state": "accepted", "nativeId": message_id}
 
     def send(self, message_id, session_id, text, source, mode="queue"):
         if self.fail is not None:
@@ -96,6 +105,43 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual([item["session_id"] for item in transport.sent], [assigned])
         self.assertEqual(result["receipt"]["created_conversation_id"], assigned)
         self.assertEqual(result["receipt"]["state"], "accepted")
+
+    def test_workspace_needs_no_acp_command_line_when_the_host_can_create(self):
+        from uuid import uuid4
+        assigned = "session-" + str(uuid4())
+        transport = self.use(FakeTransport([{"sessionId": assigned, "title": "", "cwd": str(self.root.resolve())}]))
+        transport.created_id = assigned
+        self.local["dsh_workspaces"] = {"研究": str(self.root)}
+        permit = {"operation": "create_chat", "ticket": "fixture-ticket"}
+        authorized = {"action": "task", "task_id": "creation-message",
+                      "create_options": {"workspace": "研究"}}
+        with mock.patch.object(self.adapter, "_cli", return_value=None), \
+             mock.patch("delivery_ticket.consume_local", return_value=authorized), \
+             mock.patch("dsh._acp_create", new=mock.AsyncMock()) as create:
+            result = asyncio.run(self.adapter.create_chat("temporary-ref", "hello", "creation-message",
+                                                          permit=permit))
+        create.assert_not_awaited()
+        self.assertEqual(transport.created[0]["cwd"], str(self.root.resolve()))
+        self.assertEqual(result["receipt"]["state"], "accepted")
+        self.assertEqual(result["receipt"]["created_conversation_id"], assigned)
+
+    def test_workspace_that_the_desktop_did_not_open_stays_uncertain(self):
+        from uuid import uuid4
+        assigned = "session-" + str(uuid4())
+        elsewhere = self.root / "other"
+        elsewhere.mkdir()
+        transport = self.use(FakeTransport([{"sessionId": assigned, "title": "", "cwd": str(elsewhere)}]))
+        transport.created_id = assigned
+        self.local["dsh_workspaces"] = {"研究": str(self.root)}
+        permit = {"operation": "create_chat", "ticket": "fixture-ticket"}
+        authorized = {"action": "task", "task_id": "creation-message",
+                      "create_options": {"workspace": "研究"}}
+        with mock.patch.object(self.adapter, "_cli", return_value=None), \
+             mock.patch("delivery_ticket.consume_local", return_value=authorized):
+            result = asyncio.run(self.adapter.create_chat("temporary-ref", "hello", "creation-message",
+                                                          permit=permit))
+        self.assertEqual(result["receipt"], {"state": "uncertain", "stage": "relay",
+                                             "created_conversation_id": assigned})
 
     def test_model_route_is_taken_from_its_native_option_and_must_be_restored(self):
         from uuid import uuid4
@@ -346,3 +392,4 @@ class AdapterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
