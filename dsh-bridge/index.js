@@ -223,7 +223,7 @@ async function loopbackSend(endpoint, payload) {
   return { state: 'uncertain' }
 }
 
-function registerSendTool(ctx, root, config, knownSessionsFor) {
+function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = async () => true) {
   if (root === null) {
     console.warn('[ai-collaboration-bridge] package root unknown; send tool not registered')
     return
@@ -277,33 +277,46 @@ function registerSendTool(ctx, root, config, knownSessionsFor) {
       // The host knows the registered spelling of a chat; the environment only
       // carries a convention. Resolve it against the directory snapshot.
       const known = knownSessionsFor === undefined ? async () => null : knownSessionsFor()
-      const usableId = sessionId === undefined ? undefined : (await known(sessionId)) ?? undefined
+      /**
+       * The name the package may authenticate. A bare id the desktop does not
+       * list is only trusted with the prefixed spelling when this host is known
+       * to register ids that way; guessing it blind would rename the sender.
+       */
+      const usableId = async (name) => {
+        if (name === undefined) return undefined
+        const registered = await known(name)
+        if (typeof registered === 'string') return registered
+        if (name.startsWith('session-') || !(await trustBareId(name))) return undefined
+        const prefixed = 'session-' + name
+        return (await known(prefixed)) === null ? undefined : prefixed
+      }
+      const sendingId = await usableId(sessionId)
       /**
        * Address the receiver can reply to. A name this host knows is handed out
        * exactly as registered ("session-..." or bare); an environment name that
        * matches no registration is not an address, so the letter says so.
        */
-      const senderHeader = async (sessionId) => {
-        if (typeof sessionId !== 'string' || sessionId === '') {
+      const senderHeader = async (name) => {
+        if (typeof name !== 'string' || name === '') {
           return '来源　dsh（发件会话没有提供身份，不回信也可以）'
         }
-        const registered = await known(sessionId)
+        const registered = (await known(name)) ?? (await usableId(name))
         if (typeof registered === 'string') return '来源　dsh\n来源对话　' + registered
         return '来源　dsh（发件会话只提供了环境里的名字，未确认是原聊天，不回信也可以）'
       }
-      if (waitIdle === 0 && usableId !== undefined) {
+      if (waitIdle === 0 && sendingId !== undefined) {
         const identity = localIdentity(root)
         const targetSession = localTarget(to, identity)
         const endpoint = targetSession === null ? null : bridgeEndpoint(config)
         if (endpoint !== null) {
           const messageId = randomUUID()
-          const from = 'chat://' + identity.deviceId + '/dsh/' + sessionId
+          const from = 'chat://' + identity.deviceId + '/dsh/' + sendingId
           const header = await senderHeader(sessionId)
           const letter = header + '\n\n' + text
           const data = await loopbackSend(endpoint, {
             messageId,
             sessionId: targetSession,
-            ...(usableId === undefined ? {} : { registeredSession: usableId }),
+            registeredSession: sendingId,
             text: letter,
             mode: 'queue',
           })
@@ -331,10 +344,10 @@ function registerSendTool(ctx, root, config, knownSessionsFor) {
       // authenticate the sender (a bare label for a dsh source is rejected).
       const identity = localIdentity(root)
       const envelope = identity === null ? ''
-        : 'chat://' + identity.deviceId + '/dsh/' + ((await known(sessionId)) ?? sessionId)
-      const result = await sendThroughPackage(root, usableId, {
+        : 'chat://' + identity.deviceId + '/dsh/' + (sendingId ?? sessionId)
+      const result = await sendThroughPackage(root, sendingId, {
         to, text: header + '\n\n' + text, waitIdle: args?.waitIdle,
-        ...(usableId === undefined ? {} : { registeredSession: usableId }),
+        ...(sendingId === undefined ? {} : { registeredSession: sendingId }),
         ...(envelope === '' ? {} : { sourceConversation: envelope }),
       })
       if (result && result.state === 'not_sent' && !centerRunning(root)) {
@@ -567,7 +580,36 @@ export function apply(ctx, rawConfig) {
   registerSkill(ctx, root)
   const sessionsFile = path.join(path.dirname(config.stateFile), 'dsh-sessions.json')
   const newest = { state: undefined, sessions: [] }
-  registerSendTool(ctx, root, config, () => knownSessions(sessionsFile))
+  /**
+   * The chat driving the current tool call. `ctx.agent` is not readable from a
+   * plugin mount at call time, so this asks the agents service; an absent
+   * service or initiator leaves the name unconfirmed rather than guessed.
+   */
+  const currentAgentId = () => {
+    try {
+      const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+      const initiator = typeof agents?.currentInitiator === 'function' ? agents.currentInitiator() : undefined
+      return typeof initiator?.id === 'string' && initiator.id !== '' ? initiator.id : undefined
+    } catch {
+      return undefined
+    }
+  }
+  /**
+   * Whether a name the directory does not list may still be the caller's chat,
+   * held under the prefixed spelling. Subagents look like that: the tool sees a
+   * bare id and the desktop never lists them, so the answer follows whether the
+   * chat driving this call is the one being claimed.
+   */
+  const trustBareId = async (sessionId) => {
+    // A chat the directory lists is answered by the snapshot; only an unlisted
+    // name has to be judged. The initiator is whoever is driving the tool call,
+    // so a chat whose agent differs from it is not the caller.
+    const self = currentAgentId()
+    if (self === undefined) return false
+    if (typeof sessionId !== 'string' || sessionId.startsWith('session-')) return false
+    return self === sessionId || self === 'session-' + sessionId
+  }
+  registerSendTool(ctx, root, config, () => knownSessions(sessionsFile), trustBareId)
   let token
   try {
     token = loadToken(config.tokenFile)
