@@ -191,6 +191,18 @@ class HostRegistryTests(unittest.TestCase):
         self.assertEqual(source["software"], "dsh")
         self.assertTrue(source["verified"])
 
+    def test_sender_says_a_subagent_is_not_an_original_chat(self):
+        # A subagent is outside the chat directory; the refusal should name that
+        # instead of reading like a missing registration.
+        local = {"device_id": "fictional-pc", "a2a": {"native_chat_protocol": 2}}
+        context = {"DSH_SESSION_ID": "fictional-subagent-chat", "A2A_SOURCE_CONVERSATION": ""}
+        adapter = mock.Mock()
+        adapter.current_chat.side_effect = BridgeError("DSH 原聊天不存在")
+        with mock.patch("host_adapters.get_adapter", return_value=adapter):
+            with self.assertRaises(BridgeError) as caught:
+                send.sender_at(local, {}, environ=context)
+        self.assertIn("子代理", str(caught.exception))
+
     def test_sender_still_refuses_when_neither_spelling_is_registered(self):
         local = {"device_id": "fictional-pc", "a2a": {"native_chat_protocol": 2}}
         context = {"DSH_SESSION_ID": "fictional-absent-chat", "A2A_SOURCE_CONVERSATION": ""}

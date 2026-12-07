@@ -247,6 +247,33 @@ def _other_spelling(environ, software, conversation):
     return "session-" + conversation
 
 
+def _sole_source(contexts):
+    """The one software that is sending, or a refusal naming the problem."""
+    if len(contexts) != 1:
+        raise BridgeError("未识别到唯一的实际宿主原聊天，拒绝猜测来源")
+    return contexts[0][0]
+
+
+def _refusal(contexts, local, root):
+    """Say which kind of refusal this is, so the sender knows what to do.
+
+    The package only accepts an original chat, and a subagent is not one: it
+    sits outside the chat directory. Only DSH can be checked that way today, so
+    nothing is asked of a host whose adapter is not the DSH one.
+    """
+    if len(contexts) == 1 and contexts[0][0] == "dsh":
+        from host_adapters import get_adapter
+        try:
+            adapter = get_adapter(local, "dsh", {}, root)
+            adapter.current_chat({_source_key("dsh"): contexts[0][1]})
+        except BridgeError:
+            return ("DSH 子代理或子会话不是原聊天，未发送；要发信请在桌面原聊天里发"
+                    "（协作包只接受原聊天身份，这不是权限问题，也不需要放开会话权限）")
+        except Exception:
+            pass
+    return "未识别到唯一的实际宿主原聊天，拒绝猜测来源"
+
+
 def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, root=None):
     if explicit:
         from delivery_ticket import managed
@@ -260,9 +287,13 @@ def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, roo
         return peer
     if native_v2(local):
         contexts = current_sources(environ)
-        if len(contexts) != 1:
-            raise BridgeError("未识别到唯一的实际宿主原聊天，拒绝猜测来源")
-        software = contexts[0][0]
+        # A refused caller is not the same thing as a caller that cannot be
+        # named: subagents sit outside the chat directory, so their send must
+        # say why instead of looking like a missing registration.
+        try:
+            software = _sole_source(contexts)
+        except BridgeError:
+            raise BridgeError(_refusal(contexts, local, root or ROOT)) from None
         from host_adapters import get_adapter
         adapter = get_adapter(local, software, peers, root or ROOT)
         try:
@@ -285,7 +316,7 @@ def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, roo
                 conversation = alternate
                 break
             if conversation is None:
-                raise
+                raise BridgeError(_refusal(contexts, local, root or ROOT)) from None
         ref = {"device_id": local["device_id"], "software": software, "conversation_id": conversation}
         matches = [p for p in peers.values() if _same_ref(p, ref)]
         source = matches[0] if len(matches) == 1 else peer_from_ref(ref)
