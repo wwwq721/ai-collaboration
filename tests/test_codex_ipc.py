@@ -713,6 +713,49 @@ class RouteTests(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, ipc.NotSentError)
         client.request.assert_called_once()
 
+class DesktopRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_discovery_requires_one_endpoint_owned_by_this_users_desktop(self):
+        import codex_recovery as recovery
+
+        expected = recovery.PIPE_DIRECTORY + "codex-app-tools-fixture"
+        owners = {expected: 32}
+        with mock.patch.object(recovery.os, "listdir", return_value=[
+            "codex-app-tools-fixture", "codex-app-tools-foreign", "unrelated",
+        ]), mock.patch.object(recovery, "_pipe_owner", side_effect=lambda pipe: owners.get(pipe)), \
+                mock.patch.object(recovery, "_same_desktop", return_value=True):
+            self.assertEqual(recovery._desktop_endpoint(), (expected, 32))
+            owners[recovery.PIPE_DIRECTORY + "codex-app-tools-foreign"] = 64
+            self.assertIsNone(recovery._desktop_endpoint())
+
+    def test_connection_is_rejected_if_pipe_owner_changes(self):
+        import codex_recovery as recovery
+
+        context = recovery.CodexDesktopContext(str(uuid.uuid4()), r"\\.\pipe\codex-app-tools-fixture")
+        with mock.patch.object(recovery, "_pipe_owner", side_effect=[32, 64]), \
+                mock.patch.object(recovery, "_same_desktop", return_value=True), \
+                mock.patch.object(recovery, "verify_desktop_connection", return_value=True) as verify:
+            self.assertFalse(recovery._registered(context, 32))
+        verify.assert_called_once_with(context)
+
+    async def test_recovery_verifies_the_new_chat_after_waking_it(self):
+        import codex_recovery as recovery
+
+        relay = str(uuid.uuid4())
+        pipe = recovery.PIPE_DIRECTORY + "codex-app-tools-fixture"
+        ready = mock.Mock(return_value=True)
+        with mock.patch.object(recovery, "_desktop_endpoint", return_value=(pipe, 32)), \
+             mock.patch.object(recovery, "_new_relay", return_value=relay), \
+             mock.patch.object(recovery, "_queue", return_value=True) as queue, \
+             mock.patch.object(recovery, "_wake", return_value=True) as wake, \
+             mock.patch.object(recovery, "_registered", ready):
+            context = await recovery.recover(SOURCE.parent.parent, "fixture-codex")
+        expected = recovery.CodexDesktopContext(relay, pipe)
+        self.assertEqual(context, expected)
+        queue.assert_awaited_once_with(SOURCE.parent.parent, "fixture-codex", relay)
+        wake.assert_called_once_with(relay)
+        ready.assert_called_once_with(expected, 32)
+
+
 class DirectDeliveryTests(unittest.TestCase):
     def setUp(self):
         import tempfile

@@ -144,6 +144,20 @@ class DeviceQueue:
                 raise BridgeError("设备能力声明的软件不符")
             if isinstance(result.get("directory_fields"), list):
                 safe["directory_fields"] = [key for key in ("title", "id", "group") if key in result["directory_fields"]]
+            options = result.get("create_options")
+            if isinstance(options, dict) and safe.get("create_chat_supported") is True:
+                supported = {}
+                workspace = options.get("workspace")
+                if isinstance(workspace, str) and 0 < len(workspace) <= 40 and workspace.isidentifier():
+                    supported["workspace"] = workspace
+                if options.get("model") is True:
+                    supported["model"] = True
+                permissions = options.get("permission")
+                if isinstance(permissions, list):
+                    supported["permission"] = [name for name in permissions[:16]
+                                               if isinstance(name, str) and 0 < len(name) <= 40 and name.isprintable()]
+                if supported:
+                    safe["create_options"] = supported
         else:
             raise BridgeError("设备查询操作无效")
         try:
@@ -364,6 +378,8 @@ class DeviceQueue:
                         result["target_ref"] = json.loads(task["target_ref"])
                         if self.mailbox.limits.native_v2:
                             result["operation"] = task["operation"]
+                            if task["create_options"]:
+                                result["create_options"] = json.loads(task["create_options"])
                             if tailnet:
                                 result["message_id"] = task["message_id"]
                     else:
@@ -402,6 +418,8 @@ class DeviceQueue:
                     result["message_id"] = row["message_id"]
                 if row["operation"] == "create_chat":
                     result["create_marker"] = row["create_marker"]
+                    if row["create_options"]:
+                        result["create_options"] = json.loads(row["create_options"])
                 if row["wait_idle"]:
                     result["wait_idle"] = row["wait_idle"]
             return result
@@ -433,13 +451,14 @@ class DeviceQueue:
                     # an ACK body cannot grant remote-software trust.
                     remote_proof = (authenticated_remote is True and self.mailbox.limits.native_v2
                                     and row["offered_at"] is not None and task["issued_at"] is not None)
-                    if not native_receipt_allowed(target[1], checked, authenticated_remote=remote_proof):
+                    if not native_receipt_allowed(target[1], checked, authenticated_remote=remote_proof,
+                                                  creating=task["operation"] == "create_chat"):
                         raise BridgeError("该宿主不能证明这种收件状态")
                     if target[1] == "minis" and (not scheduled_task_id or checked.get("native_id") != scheduled_task_id):
                         raise BridgeError("Minis收件回执缺少相符的调度编号")
                 saved = self.mailbox._record_delivery(db, task, checked)
                 transport_state = "accepted" if saved["state"] in {"accepted", "queued"} else saved["state"]
-                stored = {k: saved[k] for k in ("state", "stage", "native_id") if k in saved}
+                stored = {k: saved[k] for k in ("state", "stage", "native_id", "created_conversation_id") if k in saved}
                 db.execute("UPDATE device_deliveries SET state=?,text=NULL,scheduled_task_id=coalesce(?,scheduled_task_id),"
                            "receipt=?,finished=coalesce(finished,?) WHERE delivery_id=?",
                            (transport_state, scheduled_task_id, json.dumps(stored), time.time(), delivery_id))
@@ -515,7 +534,7 @@ class DeviceQueue:
             if row["mode"] == "message" and reply and reply["receipt_state"] in {"accepted", "queued", "uncertain", "not_sent"}:
                 receipt = self.mailbox._receipt_result(reply)
                 return {"state": "accepted" if receipt["state"] in {"accepted", "queued"} else receipt["state"],
-                        "receipt": {k: receipt[k] for k in ("state", "stage", "native_id") if k in receipt}}
+                        "receipt": {k: receipt[k] for k in ("state", "stage", "native_id", "created_conversation_id") if k in receipt}}
             if reply and reply["result"] is not None:
                 return {"state": "accepted"}
             state = self.state(task_id)
@@ -526,7 +545,7 @@ class DeviceQueue:
                     value = {"state": "not_sent" if state == "not_sent" or not reply["issued_at"] else "uncertain",
                              "stage": "relay"}
                     saved = self.mailbox.record_delivery(task_id, value)
-                    return {"state": saved["state"], "receipt": {k: saved[k] for k in ("state", "stage", "native_id") if k in saved}}
+                    return {"state": saved["state"], "receipt": {k: saved[k] for k in ("state", "stage", "native_id", "created_conversation_id") if k in saved}}
                 raise BridgeError("手机未接纳此任务，请核对原聊天和接收器；未重新投递")
             await asyncio.sleep(.25)
         if row["mode"] == "message":
@@ -538,5 +557,5 @@ class DeviceQueue:
                     receipt = self.mailbox._record_delivery(db, current, {"state": state, "stage": "relay"})
             else:
                 receipt = self.mailbox.record_delivery(task_id, {"state": "uncertain", "stage": "relay"})
-            return {"state": receipt["state"], "receipt": {k: receipt[k] for k in ("state", "stage", "native_id") if k in receipt}}
+            return {"state": receipt["state"], "receipt": {k: receipt[k] for k in ("state", "stage", "native_id", "created_conversation_id") if k in receipt}}
         raise BridgeError("手机未及时确认收件，请核对接收器；未重新投递", "uncertain")

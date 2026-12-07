@@ -80,7 +80,7 @@ async def query_receipt(request, job, http=None, *, include_progress=False):
     from chat_address import uses_upstream
     local, peer = request["local"], request["peer"]
     tailnet = local.get("network", {}).get("mode") == "tailnet"
-    if tailnet and isinstance(job.get("peer"), dict):
+    if tailnet and isinstance(job.get("peer"), dict) and job["peer"].get("url"):
         peer = job["peer"]
     validate_central(local, peer)
     base = (peer["url"].rsplit("/native/v2", 1)[0] if tailnet else
@@ -126,8 +126,7 @@ async def query_receipt(request, job, http=None, *, include_progress=False):
             or result.get("message_id", job["id"]) != job["id"]):
         raise ValueError("receipt does not belong to this target/message")
     receipt = normalize_receipt(result)
-    if receipt.get("created_conversation_id") and (job["peer"].get("create_chat") is not True
-                                                   or _message_target(job["peer"])[1] != "codex"):
+    if receipt.get("created_conversation_id") and job["peer"].get("create_chat") is not True:
         raise ValueError("receipt changed the original target")
     if include_progress:
         receipt.update(activity_fields(result, matched_request=(
@@ -192,15 +191,16 @@ async def exchange_message(request, client, http):
         message.metadata.update({"collaboration_target": ref_dict(peer)})
         if peer.get("create_chat") is True:
             message.metadata.update({"collaboration_create": True})
+            if peer.get("create_options"):
+                message.metadata.update({"collaboration_create_options": peer["create_options"]})
     if request.get("wait_idle"):
         message.metadata.update({"collaboration_wait_idle": request["wait_idle"]})
     if delivery_mode is not None:
         message.metadata.update({"collaboration_delivery": delivery_mode})
     outgoing = SendMessageRequest(message=message)
-    # A Codex creation needs the address assigned by the host before it can
+    # A desktop creation needs the address assigned by the host before it can
     # be continued. Ordinary sends still return as soon as possible.
-    creates_codex = peer.get("create_chat") is True and peer.get("host_software") == "codex"
-    outgoing.configuration.return_immediately = not creates_codex
+    outgoing.configuration.return_immediately = peer.get("create_chat") is not True
     try:
         request["attempted"] = True
         async for event in client.send_message(outgoing):
@@ -260,11 +260,11 @@ async def exchange(request):
         if (token or tailnet) and any(origin(interface.url) != origin(url) for interface in card.supported_interfaces):
             reason = "未转送访问令牌" if token else "未发送"
             raise ValueError("Agent Card 指向其他站点，" + reason)
-        # SDK polling forces return_immediately, even if the request asks
-        # to wait for the new Codex address to be available.
-        creates_codex = peer.get("create_chat") is True and peer.get("host_software") == "codex"
+        # SDK polling forces return_immediately. New chats wait for the
+        # adapter's first receipt, which may be a durable, deferred creation.
+        creates_chat = peer.get("create_chat") is True
         client = ClientFactory(ClientConfig(
-            httpx_client=http, streaming=False, polling=not creates_codex,
+            httpx_client=http, streaming=False, polling=not creates_chat,
             supported_protocol_bindings=["JSONRPC"], accepted_output_modes=["text/plain"],
         )).create(card)
         from message_delivery import DELIVERY_TIMING_SKILL_ID, SKILL_ID

@@ -251,6 +251,7 @@ class Receiver:
                 ("relay", "TEXT NOT NULL DEFAULT ''"),
                 ("effect_key", "TEXT"),
                 ("effect_digest", "TEXT"),
+                ("create_options", "TEXT"),
             ):
                 if name not in columns:
                     db.execute("ALTER TABLE receipts ADD COLUMN " + name + " " + definition)
@@ -375,14 +376,15 @@ class Receiver:
             row = db.execute("SELECT * FROM receipts WHERE delivery_id=?", (delivery_id,)).fetchone()
             return dict(row) if row else None
 
-    def _save_state(self, delivery_id, state, task_id=None, receipt=None):
+    def _save_state(self, delivery_id, state, task_id=None, receipt=None, *, refresh_ack=False):
         with self._db() as db:
             row = db.execute("SELECT mode FROM receipts WHERE delivery_id=?", (delivery_id,)).fetchone()
             if row and row["mode"] == "message":
                 from message_delivery import normalize_receipt
                 receipt = normalize_receipt(receipt or {"state": state, "stage": "relay"})
-            db.execute("UPDATE receipts SET state=?, scheduled_task_id=?, updated=?,receipt=? WHERE delivery_id=?",
-                       (state, task_id, self.clock(), json.dumps(receipt) if receipt else None, delivery_id))
+            db.execute("UPDATE receipts SET state=?, scheduled_task_id=?, updated=?,receipt=?,"
+                       "acked=CASE WHEN ? THEN 0 ELSE acked END WHERE delivery_id=?",
+                       (state, task_id, self.clock(), json.dumps(receipt) if receipt else None, refresh_ack, delivery_id))
 
     def _claim(self, delivery_id, delivery, state="dispatching"):
         now = self.clock()
@@ -397,18 +399,19 @@ class Receiver:
             if not self.native_v2 and count >= MAX_RECEIPTS:
                 return False
             from a2a_state import stored_bytes
+            options = json.dumps(delivery["create_options"]) if delivery.get("create_options") else None
             self.limits.check_storage(db, self.db_path.parent, stored_bytes(
-                delivery_id, delivery.get("reply_to"), delivery.get("peer"), delivery.get("conversation_id")))
+                delivery_id, delivery.get("reply_to"), delivery.get("peer"), delivery.get("conversation_id"), options))
             db.execute("""INSERT OR IGNORE INTO receipts(
-                delivery_id,state,created,updated,acked,reply_to,peer,conversation_id,expires_at,mode,operation,relay
-            ) VALUES(?,?,?,?,0,?,?,?,?,?,?,?)""",
+                delivery_id,state,created,updated,acked,reply_to,peer,conversation_id,expires_at,mode,operation,relay,create_options
+            ) VALUES(?,?,?,?,0,?,?,?,?,?,?,?,?)""",
                        (delivery_id, state, now, now,
                         delivery.get("reply_to") if isinstance(delivery.get("reply_to"), str) else None,
                         delivery.get("peer") if isinstance(delivery.get("peer"), str) else None,
                         delivery.get("conversation_id") if isinstance(delivery.get("conversation_id"), str) else None,
                         expiry, "message" if delivery.get("mode") == "message" else "legacy",
                         delivery.get("operation", "deliver") if isinstance(delivery.get("operation", "deliver"), str) else "invalid",
-                        self.relay))
+                        self.relay, options))
             inserted = db.execute("SELECT changes()").fetchone()[0] == 1
             self.limits.check_storage(db, self.db_path.parent)
             return inserted
@@ -453,6 +456,7 @@ class Receiver:
 
     def _native_permission(self, peer, delivery):
         from chat_address import ref_dict
+        from message_delivery import creation_options
         try:
             permission = self._request("POST", "/authorize", {"delivery_id": delivery["delivery_id"]}, timeout=15)
         except BridgeError as error:
@@ -462,6 +466,7 @@ class Receiver:
                     or ref_dict(permission.get("source_ref")) != ref_dict(delivery["source_ref"])
                     or ref_dict(permission.get("target_ref")) != ref_dict(delivery["target_ref"])
                     or permission.get("operation", "deliver") != delivery.get("operation", "deliver")
+                    or creation_options(permission.get("create_options")) != creation_options(delivery.get("create_options"))
                     or type(permission.get("wait_idle", 0)) is not int
                     or permission.get("wait_idle", 0) != delivery.get("wait_idle", 0)
                     or self.tailnet and permission.get("message_id") != delivery["message_id"]):
@@ -472,6 +477,7 @@ class Receiver:
                 raise ValueError("authorized delivery mismatch")
         except (ValueError, TypeError, KeyError, BridgeError) as error:
             raise BridgeError("后台最终许可与来信来源或目标不符，未投递", "not_sent") from error
+        return permission
 
     def _invoke(self, peer, delivery):
         from delivery_ticket import managed
@@ -482,8 +488,13 @@ class Receiver:
             operation = delivery.get("operation", "deliver")
             wait_idle = delivery.get("wait_idle", 0)
             if operation == "create_chat":
-                if adapter.capabilities().get("create_chat_supported") is not True:
+                from message_delivery import creation_options
+                creator = getattr(adapter, "create_via_receiver", None)
+                capabilities = self._resolve_result(adapter.capabilities())
+                if (not callable(creator) or capabilities.get("network_create_chat_supported") is not True
+                        or capabilities.get("create_chat_supported") is not True):
                     raise BridgeError("目标软件尚不支持新建并返回可续接的聊天地址，未投递")
+                options = creation_options(delivery.get("create_options"), capabilities)
             else:
                 verified = adapter.verify_target(peer["conversation_id"])
                 if not isinstance(verified, dict) or verified.get("exists") is not True or ref_dict(verified) != ref_dict(peer):
@@ -496,12 +507,12 @@ class Receiver:
                 if wait_seconds <= 0:
                     raise BridgeError("等待当前轮已超时，未投递")
                 self._resolve_result(wait_for_idle(peer["conversation_id"], wait_seconds))
-            self._native_permission(peer, delivery)
+            permission = self._native_permission(peer, delivery)
             if operation == "create_chat":
-                # A network authorization is not an opaque capability from a
-                # desktop's own local service. No adapter may silently replace
-                # a missing, safe remote creation path with an ordinary send.
-                raise BridgeError("网络收件器尚未接入安全的新建执行入口，未投递", "not_sent")
+                marker = permission.get("create_marker")
+                if not isinstance(marker, str) or not re.fullmatch(r"[0-9a-f]{32}", marker):
+                    raise BridgeError("后台未签发有效的新建聊天归属标记")
+                return self._resolve_result(creator(delivery["text"], delivery["delivery_id"], options))
             if self.deliver_callback:
                 return self._resolve_result(self.deliver_callback(self.local, peer, delivery["text"], delivery["delivery_id"]))
             return self._resolve_result(adapter.deliver(peer["conversation_id"], delivery["text"],
@@ -538,10 +549,13 @@ class Receiver:
             return None, "not_sent"
         text = delivery.get("text")
         if delivery.get("mode") == "message":
-            from message_delivery import encode_payload
+            from message_delivery import creation_options, encode_payload
             from access_policy import chat_ref
             try:
                 payload = delivery.get("message")
+                options = creation_options(delivery.get("create_options"))
+                if options and (not self.native_v2 or delivery.get("operation") != "create_chat"):
+                    raise ValueError("options require native creation")
                 wait_idle = delivery.get("wait_idle", 0)
                 if (type(wait_idle) is not int or not 0 <= wait_idle <= 600
                         or wait_idle and (not self.native_v2 or delivery.get("operation", "deliver") != "deliver")):
@@ -593,7 +607,10 @@ class Receiver:
             expiry = delivery.get("expires_at")
             if isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or not math.isfinite(expiry) or expiry <= self.clock():
                 return {**delivery, "delivery_id": delivery_id}, "not_sent"
-            return (target, {**delivery, "delivery_id": delivery_id, "text": text}), None
+            normalized = {**delivery, "delivery_id": delivery_id, "text": text}
+            if options:
+                normalized["create_options"] = options
+            return (target, normalized), None
         if delivery.get("mode", "legacy") != "legacy":
             return {**delivery, "delivery_id": delivery_id}, "not_sent"
         if not isinstance(text, str) or not text.strip():
@@ -636,7 +653,8 @@ class Receiver:
             raise BridgeError("私网来信缺少可核对的消息编号，未投递")
         key = sha256(_json_bytes([to_address(item["source_ref"]), message_id])).hexdigest()
         digest = sha256(_json_bytes([to_address(item["target_ref"]), item["message"]["message"],
-                                      item.get("operation", "deliver"), item.get("wait_idle", 0)])).hexdigest()
+                                      item.get("operation", "deliver"), item.get("wait_idle", 0),
+                                      *([item["create_options"]] if item.get("create_options") else [])])).hexdigest()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             prior = db.execute("SELECT * FROM receipts WHERE effect_key=?", (key,)).fetchone()
@@ -656,7 +674,7 @@ class Receiver:
                 # The relay still needs its own receipt authorization; the host
                 # operation belongs to the first delivery and is never replayed.
                 self._native_permission(peer, normalized)
-                return ("accepted" if prior["state"] == "accepted" else "uncertain", None,
+                return ("accepted" if prior["state"] == "accepted" else "uncertain", prior["scheduled_task_id"],
                         json.loads(prior["receipt"]) if prior["receipt"] else None)
         result = self._invoke(peer, normalized)
         state = "accepted" if isinstance(result, dict) and result.get("state") == "accepted" else "uncertain"
@@ -666,7 +684,7 @@ class Receiver:
         receipt = None
         if normalized.get("mode") == "message":
             from message_delivery import native_receipt
-            receipt = native_receipt(peer, result)
+            receipt = native_receipt({**peer, "create_chat": normalized.get("operation") == "create_chat"}, result)
             state = "accepted" if receipt["state"] in {"accepted", "queued"} else receipt["state"]
         return state, task_id, receipt
 
@@ -694,7 +712,10 @@ class Receiver:
                 answer["receipt"] = json.loads(old["receipt"])
             return answer
         self._prune_receipts()
-        inserted = self._claim(delivery_id, delivery)
+        # Store only checked options. Invalid requests get a failure receipt,
+        # with no queued work and no user-supplied metadata saved.
+        claimed = validated[1] if not error_state else {k: v for k, v in delivery.items() if k != "create_options"}
+        inserted = self._claim(delivery_id, claimed)
         if not inserted:
             # At the cap we leave the server delivery unacknowledged so it can
             # be retried after safe receipt pruning creates room.
@@ -721,10 +742,12 @@ class Receiver:
             answer["receipt"] = json.loads(self._receipt(delivery_id)["receipt"])
         return answer
 
-    def _control_result(self, operation, data, result):
+    def _control_result(self, operation, data, result, adapter):
         from device_queue import DeviceQueue
         if operation == "capabilities" and isinstance(result, dict):
-            result = DeviceQueue.network_capabilities({**result, "network_create_chat_supported": False})
+            if not callable(getattr(adapter, "create_via_receiver", None)):
+                result = {**result, "network_create_chat_supported": False}
+            result = DeviceQueue.network_capabilities(result)
         return DeviceQueue.control_response(operation, data, result, self.local["device_id"])
 
     def _control_ack(self, control_id, operation, result):
@@ -796,7 +819,7 @@ class Receiver:
                 else:
                     result = adapter.capabilities()
                 result = self._resolve_result(result)
-                result = self._control_result(operation, data, result)
+                result = self._control_result(operation, data, result, adapter)
             except Exception:
                 result = {"state": "not_sent", "error": "设备目录或目标核验失败，请核对宿主及查询条件"}
             with self._db() as db:
@@ -823,9 +846,45 @@ class Receiver:
                         continue
                 elif now < row["created"] + RECEIPT_TTL:
                     continue
-                if row["state"] == "accepted" and row["scheduled_task_id"] and not row["cleanup_done"]:
+                if (row["state"] == "accepted" and row["scheduled_task_id"] and not row["cleanup_done"]
+                        and row["operation"] != "create_chat"):
                     continue
                 db.execute("DELETE FROM receipts WHERE delivery_id=?", (row["delivery_id"],))
+
+    def _maintain_creation(self, row):
+        from chat_address import from_address
+        from host_adapters import get_adapter
+        from message_delivery import normalize_receipt
+
+        task_id, delivery_id = row["scheduled_task_id"], row["delivery_id"]
+        receipt = normalize_receipt(json.loads(row["receipt"]))
+        software = from_address(row["peer"])["software"]
+        adapter = get_adapter(self.local, software, self.peers, self.root)
+        if receipt["state"] == "queued" and not receipt.get("created_conversation_id"):
+            resolve = getattr(adapter, "finish_create", None)
+            if not callable(resolve):
+                return False
+            with self._db() as db:
+                owner = db.execute("SELECT delivery_id,receipt FROM receipts WHERE scheduled_task_id=? AND "
+                                   "peer=? AND operation='create_chat' ORDER BY created,rowid LIMIT 1",
+                                   (task_id, row["peer"])).fetchone()
+            if owner and owner["delivery_id"] != delivery_id:
+                result = json.loads(owner["receipt"]) if owner["receipt"] else None
+            else:
+                result = self._resolve_result(resolve(task_id, delivery_id, json.loads(row["create_options"] or "{}")))
+            if (not result or not result.get("created_conversation_id")
+                    or result.get("native_id") != task_id or result.get("state") not in {"accepted", "uncertain"}):
+                return False
+            receipt = normalize_receipt(result)
+            self._save_state(delivery_id, receipt["state"], task_id, receipt, refresh_ack=True)
+            self._ack(delivery_id, receipt["state"], task_id)
+        if not receipt.get("created_conversation_id"):
+            return False
+        cleanup = getattr(adapter, "cleanup_creation", None)
+        if not callable(cleanup):
+            return True
+        result = self._resolve_result(cleanup(task_id, delivery_id, receipt["created_conversation_id"]))
+        return isinstance(result, dict) and result.get("state") in {"removed", "missing"}
 
     def maintenance(self, force=False):
         """Retry durable ACKs and clean owned Minis follow-ups at most once/minute."""
@@ -856,7 +915,8 @@ class Receiver:
             pending = [dict(row) for row in db.execute("SELECT * FROM receipts WHERE relay=? AND acked=0 AND ack_expired=0",
                                                        (self.relay,))]
             cleanup = [dict(row) for row in db.execute(
-                "SELECT * FROM receipts WHERE relay=? AND state='accepted' AND scheduled_task_id IS NOT NULL AND cleanup_done=0",
+                "SELECT * FROM receipts WHERE relay=? AND (state='accepted' OR operation='create_chat' AND state='uncertain') "
+                "AND scheduled_task_id IS NOT NULL AND cleanup_done=0",
                 (self.relay,))]
         acked = 0
         for row in pending:
@@ -880,12 +940,16 @@ class Receiver:
             if not should_cleanup or not row["conversation_id"]:
                 continue
             try:
-                import minis
-                result = minis.cleanup_task(row["scheduled_task_id"], row["delivery_id"],
-                                            row["conversation_id"], expired=expired and not row["reply_received"])
+                if row["operation"] == "create_chat":
+                    done = self._maintain_creation(row)
+                else:
+                    import minis
+                    result = minis.cleanup_task(row["scheduled_task_id"], row["delivery_id"],
+                                                row["conversation_id"], expired=expired and not row["reply_received"])
+                    done = isinstance(result, dict) and result.get("state") in {"removed", "missing"}
             except Exception:
                 continue
-            if isinstance(result, dict) and result.get("state") in {"removed", "missing"}:
+            if done:
                 with self._db() as db:
                     db.execute("UPDATE receipts SET cleanup_done=1,updated=? WHERE delivery_id=?",
                                (self.clock(), row["delivery_id"]))

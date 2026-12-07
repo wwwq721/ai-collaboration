@@ -1,7 +1,6 @@
 """Conversation messages and bounded, machine-only delivery receipts."""
 import hashlib
 import json
-import uuid
 
 from access_policy import chat_ref, compact, registration_alias
 from chat_address import conversation_label, from_address
@@ -50,10 +49,35 @@ def validate_delivery(delivery, wait_idle):
         raise BridgeError("insert 与正数等待秒数不能同时指定")
 
 
+def creation_options(value=None, capabilities=None):
+    """Validate new-chat options, optionally against the receiving adapter."""
+    if value is None:
+        return {}
+    if (not isinstance(value, dict) or set(value) - {"workspace", "permission", "model"}
+            or any(not isinstance(item, str) or not 0 < len(item) <= 200
+                   or not item.isprintable() or item.strip() != item for item in value.values())):
+        raise BridgeError("新聊天的位置、权限或模型格式无效")
+    if capabilities is not None:
+        supported = capabilities.get("create_options", {})
+        if not isinstance(supported, dict):
+            raise BridgeError("目标软件返回的新建能力无效")
+        if "workspace" in value and not supported.get("workspace"):
+            raise BridgeError("目标软件当前不提供选择新聊天位置")
+        if "model" in value and supported.get("model") is not True:
+            raise BridgeError("目标软件当前不提供选择新聊天模型")
+        permissions = supported.get("permission", [])
+        if "permission" in value and (not isinstance(permissions, list) or value["permission"] not in permissions):
+            raise BridgeError("目标软件当前不提供该新聊天权限")
+    return {key: value[key] for key in ("workspace", "permission", "model") if key in value}
+
+
 def request_hash(target, text, *, delivery=None, wait_idle=0):
     value = {"target": chat_ref(target), "message": text}
     if isinstance(target, dict) and target.get("create_chat") is True:
         value["operation"] = "create_chat"
+        options = creation_options(target.get("create_options"))
+        if options:
+            value["create_options"] = options
     if delivery is not None:
         value["delivery"] = delivery
         value["wait_idle"] = wait_idle
@@ -82,8 +106,9 @@ def normalize_receipt(value):
     created_id = value.get("created_conversation_id")
     if created_id is not None:
         try:
-            if state not in {"accepted", "uncertain"} or str(uuid.UUID(created_id)) != created_id:
+            if state not in {"accepted", "queued", "uncertain"}:
                 raise ValueError()
+            chat_ref(["local", "native", created_id])
         except (TypeError, ValueError, AttributeError) as error:
             raise BridgeError("新建聊天回执没有有效的宿主编号", "uncertain") from error
         result["created_conversation_id"] = created_id
@@ -104,13 +129,14 @@ def activity_fields(value, *, matched_request=False):
 def native_receipt(peer, result):
     if not isinstance(result, dict):
         return {"state": "uncertain", "stage": "relay"}
-    if result.get("state") in {"uncertain", "not_sent"}:
-        return {"state": result["state"], "stage": "relay"}
     if "receipt" in result:
         receipt = normalize_receipt(result["receipt"])
-        if peer["software"] == "minis" and (receipt["state"], receipt["stage"]) != ("queued", "minis_scheduler"):
+        if (peer["software"] == "minis" and receipt["state"] in {"accepted", "queued"}
+                and not native_receipt_allowed("minis", receipt, creating=peer.get("create_chat") is True)):
             raise BridgeError("Minis当前只确认调度排队", "uncertain")
         return receipt
+    if result.get("state") in {"uncertain", "not_sent"}:
+        return {"state": result["state"], "stage": "relay"}
     if result.get("state") == "accepted":
         if peer["software"] == "minis" and result.get("route") == "follow-up" and result.get("scheduled_task_id"):
             return normalize_receipt({"state": "queued", "stage": "minis_scheduler", "native_id": result["scheduled_task_id"]})
@@ -122,7 +148,7 @@ def native_receipt(peer, result):
     return {"state": "uncertain", "stage": "relay"}
 
 
-def native_receipt_allowed(software, receipt, *, authenticated_remote=False):
+def native_receipt_allowed(software, receipt, *, authenticated_remote=False, creating=False):
     """Use a local trusted registry or the paired device's authorized handoff."""
     from host_registry import NATIVE_SOFTWARE
     from access_policy import valid_native_software
@@ -134,6 +160,9 @@ def native_receipt_allowed(software, receipt, *, authenticated_remote=False):
     except (BridgeError, TypeError):
         return False
     proof = checked["state"], checked["stage"]
+    if (software == "minis" and creating and proof == ("accepted", "native_host")
+            and checked.get("created_conversation_id") and checked.get("native_id")):
+        return True
     builtins = {"minis": {("queued", "minis_scheduler")},
                 "codex": {("accepted", "native_host")},
                 "workbuddy": {("accepted", "native_host"), ("queued", "host_queue")}}

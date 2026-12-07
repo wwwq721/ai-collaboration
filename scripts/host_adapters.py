@@ -66,6 +66,12 @@ def _peer_values(peers):
             yield {**peer, "alias": peer.get("alias", key)}
 
 
+class CodexDesktopUnavailable(BridgeError):
+    def __init__(self, executable):
+        super().__init__("Codex 原聊天未取得可投递的连接，未送出")
+        self.executable = executable
+
+
 class NativeAdapter:
     def __init__(self, local, software, peers=None, root=None, *, codex_server=None):
         if software not in BUILTIN_SOFTWARE:
@@ -105,6 +111,9 @@ class NativeAdapter:
         # values below describe adapter mechanisms, not live availability.
         busy = {"codex": "wait_or_steer", "workbuddy": "wait_or_native_queue",
                 "minis": "native_follow_up_queue_or_reject"}
+        minis_receiver = self.software == "minis" and self.local.get("platform") == "minis"
+        creation = {"codex": {"workspace": "project", "model": True},
+                    "minis": {"workspace": "group", "model": True}, "workbuddy": {"model": True}}
         return {"software": self.software, "available": None,
                 "target_original_chat": True, "idle_wake": True,
                 "busy_policy": busy[self.software], "status_supported": True,
@@ -117,12 +126,14 @@ class NativeAdapter:
                 "current_chat_supported": True, "verify_target_supported": True,
                 "find_chats_supported": True, "directory_fields": ["title", "id", "group"],
                 "directory_complete": None, "create_chat_supported": (
-                    self.software == "workbuddy" or self.codex_server is not None
+                    self.software == "workbuddy" or self.codex_server is not None or minis_receiver
                 ),
+                "network_create_chat_supported": minis_receiver,
+                "create_options": creation[self.software],
                 "create_chat_reason": {
                     "codex": "须由电脑协作后台调用 Codex App Server，并返回宿主生成的原聊天地址",
                     "workbuddy": "需要已持久保存的预分配编号和创建专用的一次性许可",
-                    "minis": "已知 new 调度不返回可续接聊天编号，任务号不能作为聊天地址",
+                    "minis": "需要手机收件器读取调度后生成的原聊天编号",
                 }[self.software]}
 
     def _book(self):
@@ -226,7 +237,26 @@ class NativeAdapter:
         """Create and first-send only for a persisted, authorized request."""
         if not self._creating(permit):
             raise BridgeError("新建原聊天需要后台签发的创建专用一次性许可")
-        return await self.deliver(chat_id, text, message_id, source, wait_idle, permit)
+        result = await self.deliver(chat_id, text, message_id, source, wait_idle, permit)
+        if self.software == "workbuddy" and isinstance(result, dict) and isinstance(result.get("receipt"), dict):
+            target = self._addressed_peer(chat_id)
+            if result.get("created_chat") == ChatRef.from_peer(target).to_dict():
+                result["receipt"]["created_conversation_id"] = chat_id
+        return result
+
+    def create_via_receiver(self, text, message_id, options):
+        if self.software != "minis" or self.local.get("platform") != "minis":
+            raise BridgeError("该软件不使用手机调度入口")
+        import minis
+        return minis.create_chat(text, message_id, options, root=self.root)
+
+    def finish_create(self, task_id, message_id, options):
+        import minis
+        return minis.finish_create(task_id, message_id, options, root=self.root)
+
+    def cleanup_creation(self, task_id, message_id, chat_id):
+        import minis
+        return minis.cleanup_task(task_id, message_id, chat_id, root=self.root, new=True)
 
     @staticmethod
     def _codex_metadata_supported(executable):
@@ -587,9 +617,75 @@ class NativeAdapter:
                     break
         return observed
 
+    @staticmethod
+    def _codex_created_id(result, reservation):
+        from send import _canonical_uuid
+        thread = result.get("thread", {})
+        assigned = thread.get("id")
+        if not _canonical_uuid(assigned) or assigned == reservation or thread.get("ephemeral") is not False:
+            raise RuntimeError("Codex did not return a persistent thread id")
+        return assigned
+
+    @staticmethod
+    async def _check_codex_model(server, model):
+        params = {"includeHidden": False, "limit": 100}
+        seen = set()
+        try:
+            while True:
+                response = await server.request("model/list", params)
+                models = response.get("data")
+                if not isinstance(models, list):
+                    break
+                if any(isinstance(item, dict) and item.get("hidden") is not True
+                       and item.get("model") == model for item in models):
+                    return
+                cursor = response.get("nextCursor")
+                if not isinstance(cursor, str) or not cursor or cursor in seen:
+                    break
+                seen.add(cursor)
+                params["cursor"] = cursor
+        except (OSError, RuntimeError, TimeoutError, TypeError, AttributeError) as error:
+            raise BridgeError("Codex 未能读取可用模型，未新建") from error
+        raise BridgeError("Codex 未确认该模型可用，未新建")
+
+    async def _create_codex_in_project(self, executable, reservation, params, context, project_id, payload):
+        from codex_ipc import CodexAppServer, open_app_tools
+
+        created = {}
+        # Release this new chat's CLI writer before the verified desktop opens
+        # it. The desktop's normal delivery makes it available in its sidebar.
+        creator = CodexAppServer()
+        try:
+            try:
+                await creator.ready(executable)
+                result = await creator.request("thread/start", params)
+                assigned = self._codex_created_id(result, reservation)
+                created["created_conversation_id"] = assigned
+                model = params.get("model")
+                if model is not None and result.get("model") != model:
+                    raise RuntimeError("Codex did not confirm the requested model")
+                cwd = result.get("cwd")
+                if not isinstance(cwd, str) or Path(cwd).resolve() != Path(params["cwd"]):
+                    raise RuntimeError("Codex did not verify the requested working directory")
+                await creator.request("thread/name/set", {"threadId": assigned, "name": "AI 协作新聊天"})
+            finally:
+                await creator.close()
+
+            def send_and_place():
+                with open_app_tools(context) as tools:
+                    if tools is None:
+                        return False
+                    tools.deliver(assigned, payload, **({"model": model} if model is not None else {}))
+                    return tools.place_in_project(assigned, project_id)
+            if not await asyncio.to_thread(send_and_place):
+                raise RuntimeError("Codex did not confirm desktop project membership")
+        except (OSError, RuntimeError, TimeoutError, ValueError, TypeError, AttributeError):
+            return {"receipt": {"state": "uncertain", "stage": "relay", **created}}
+        return {"receipt": {"state": "accepted", "stage": "native_host", **created}}
+
     async def _deliver_codex(self, peer, text, message_id, wait_idle, permit, creating):
         from delivery_ticket import consume_local
-        from message_delivery import encode_payload
+        from message_delivery import creation_options, encode_payload
         from send import _canonical_uuid, _codex_app_tools
 
         chat_id = peer["conversation_id"]
@@ -616,6 +712,7 @@ class NativeAdapter:
                 return result
         executable = self._codex_executable()
         loaded_id = None
+        target_verified = False
         try:
             try:
                 if executable is None:
@@ -627,6 +724,7 @@ class NativeAdapter:
                     thread = result.get("thread", {})
                     if thread.get("id") != chat_id:
                         raise RuntimeError("Codex thread identity mismatch")
+                    target_verified = True
                     if thread.get("status", {}).get("type") == "notLoaded":
                         result = await server.request("thread/resume", {**params, "excludeTurns": True})
                         thread = result.get("thread", {})
@@ -647,6 +745,8 @@ class NativeAdapter:
             except BridgeError:
                 raise
             except (OSError, RuntimeError, TimeoutError, KeyError, TypeError, AttributeError) as error:
+                if os.name == "nt" and target_verified and allow_busy and server.desktop_context is None:
+                    raise CodexDesktopUnavailable(executable) from error
                 if not creating and wait_idle:
                     # The desktop may hold the writer. Its older idle-only
                     # entry is still usable where the native pipe is available.
@@ -658,16 +758,41 @@ class NativeAdapter:
             if (claimed.get("task_id") != message_id or claimed.get("action") != "task"
                     or allow_busy and not creating and claimed["allow_busy"] is not True):
                 raise BridgeError("后台未许可该原聊天的直达投递")
+            create_params = {"ephemeral": False}
+            project_id, desktop = None, None
+            if creating:
+                options = creation_options(claimed.get("create_options"), self.capabilities())
+                if "model" in options:
+                    await self._check_codex_model(server, options["model"])
+                    create_params["model"] = options["model"]
+                if "workspace" in options:
+                    from codex_ipc import open_app_tools
+
+                    # Only the current desktop connection can identify and place
+                    # a project. No caller-supplied path becomes a Codex cwd.
+                    desktop = server.desktop_context
+                    if desktop is None and await server.recover_desktop(self.root, executable):
+                        desktop = server.desktop_context
+                    def get_project():
+                        with open_app_tools(desktop) as tools:
+                            if tools is None:
+                                raise RuntimeError("Codex 桌面项目入口未连接")
+                            return tools.local_project(options["workspace"])
+                    try:
+                        project_id, create_params["cwd"] = await asyncio.to_thread(get_project)
+                    except (OSError, RuntimeError, ValueError, KeyError) as error:
+                        raise BridgeError("Codex 未确认选定的本机项目，未新建") from error
+                    return await self._create_codex_in_project(executable, chat_id, create_params, desktop,
+                                                               project_id, payload)
             created = {}
             try:
                 if creating:
-                    result = await server.request("thread/start", {"ephemeral": False})
-                    thread = result.get("thread", {})
-                    assigned = thread.get("id")
-                    if not _canonical_uuid(assigned) or assigned == chat_id or thread.get("ephemeral") is not False:
-                        raise RuntimeError("Codex did not return a persistent thread id")
+                    result = await server.request("thread/start", create_params)
+                    assigned = self._codex_created_id(result, chat_id)
                     loaded_id = chat_id = assigned
                     created["created_conversation_id"] = assigned
+                    if "model" in create_params and result.get("model") != create_params["model"]:
+                        raise RuntimeError("Codex did not confirm the requested model")
                 result = await server.request("turn/start", {
                     "threadId": chat_id, "input": [],
                     "toolOutput": {"namespace": "ai_collaboration", "name": "incoming_message", "output": payload},
@@ -762,5 +887,10 @@ async def deliver_local(root, local, peers, origin, text, message_id,
         raise BridgeError("回件来源不是本设备原聊天")
     options = {"codex_server": codex_server} if codex_server is not None else {}
     adapter = get_adapter(local, origin.software, peers, root, **options)
-    result = adapter.deliver(origin.conversation_id, text, message_id, source, wait_idle, permit)
+    callback = adapter.deliver
+    if isinstance(permit, dict) and permit.get("operation") == "create_chat":
+        callback = getattr(adapter, "create_chat", None)
+        if not callable(callback):
+            raise BridgeError("本机适配器不提供新建执行入口")
+    result = callback(origin.conversation_id, text, message_id, source, wait_idle, permit)
     return await result if inspect.isawaitable(result) else result

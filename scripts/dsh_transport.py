@@ -173,6 +173,7 @@ class DshTransport:
                 "sessionId": item["sessionId"],
                 "title": item.get("title") if isinstance(item.get("title"), str) else "",
                 "running": item.get("running") if isinstance(item.get("running"), bool) else None,
+                **({"cwd": item["cwd"]} if isinstance(item.get("cwd"), str) else {}),
             })
         return {"chats": result, "complete": value["complete"]}
 

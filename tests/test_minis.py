@@ -12,6 +12,60 @@ import minis
 from workbuddy import BridgeError
 
 
+class MinisCreateTests(unittest.TestCase):
+    def test_native_new_returns_only_schedule_then_reads_the_original_chat_and_places_it(self):
+        group = {"groups": [{"name": "测试组", "session_count": 1}]}
+        task = {"id": "task-new", "label": "a2a-msg-new", "target": "NEW_SESSION", "trigger": "once"}
+        created = {"created": task, "deliveryTarget": {"target": "new", "defaulted": False}}
+        schedule = Runner(completed(group), completed(created))
+        options = {"workspace": "测试组"}
+        queued = minis.create_chat("new body", "msg-new", options, schedule)
+        self.assertEqual(queued["receipt"], {"state": "queued", "stage": "minis_scheduler", "native_id": "task-new"})
+        self.assertEqual(schedule.calls[1][0][:6], ["minis-scheduled", "create", "--target", "new", "--after", "1s"])
+        pending = Runner(completed({"tasks": [{**task, "enabled": True, "firedCount": 0}]}))
+        self.assertIsNone(minis.finish_create("task-new", "msg-new", options, pending))
+        fired = {**task, "enabled": False, "firedCount": 1, "lastFiredAt": 1, "lastResultSessionId": "actual-chat"}
+        resolve = Runner(completed({"tasks": [fired]}), completed(status("actual-chat", group="")),
+                         completed(group), completed({"ok": True}), completed(status("actual-chat", group="测试组")))
+        self.assertEqual(minis.finish_create("task-new", "msg-new", options, resolve), {
+            "state": "accepted", "stage": "native_host", "native_id": "task-new",
+            "created_conversation_id": "actual-chat"})
+        self.assertEqual(resolve.calls[3][0][:6],
+                         ["minis-sessions-cli", "update", "--id", "actual-chat", "--group", "测试组"])
+
+    def test_explicit_model_is_forwarded_to_scheduler_and_checked_on_the_actual_new_chat(self):
+        task = {"id": "task-new", "label": "a2a-msg-new", "target": "NEW_SESSION",
+                "trigger": "once", "model": "entry:fixture"}
+        runner = Runner(completed({"created": task, "deliveryTarget": {"target": "new", "defaulted": False}}))
+        options = {"model": "minis-model-id"}
+        self.assertEqual(minis.create_chat("new body", "msg-new", options, runner)["receipt"]["state"], "queued")
+        args = runner.calls[0][0]
+        self.assertEqual(args[args.index("--model") + 1], "minis-model-id")
+        fired = {**task, "enabled": False, "firedCount": 1, "lastFiredAt": 1, "lastResultSessionId": "actual-chat"}
+        for effective, expected in (("minis-model-id", "accepted"), ("unrequested-default", "uncertain")):
+            with self.subTest(effective=effective):
+                resolve = Runner(completed({"tasks": [fired]}), completed(status("actual-chat", model_name=effective)))
+                receipt = minis.finish_create("task-new", "msg-new", options, resolve)
+                self.assertEqual(receipt["state"], expected)
+                self.assertEqual(receipt["created_conversation_id"], "actual-chat")
+
+    def test_unknown_group_is_rejected_before_scheduling(self):
+        runner = Runner(completed({"groups": []}))
+        with self.assertRaisesRegex(BridgeError, "分组不存在"):
+            minis.create_chat("new body", "msg-new", {"workspace": "不存在"}, runner)
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_explicit_native_model_rejection_is_not_retried(self):
+        error = completed({}, returncode=2)
+        error.stdout = "minis-scheduled: --model: no matching model"
+        error.stderr = ""
+        runner = Runner(error)
+        with self.assertRaises(BridgeError) as caught:
+            minis.create_chat("new body", "msg-new", {"model": "nonexistent-model"}, runner)
+        self.assertEqual(caught.exception.state, "not_sent")
+        self.assertEqual(len(runner.calls), 1)
+
+
 class FirstUsePathTests(unittest.TestCase):
     def test_public_entries_record_only_inside_the_explicit_temporary_root(self):
         from host_registry import software_paths
@@ -121,6 +175,12 @@ class FirstUsePathTests(unittest.TestCase):
 
 def completed(value, returncode=0):
     return SimpleNamespace(stdout=json.dumps(value), stderr="private diagnostic", returncode=returncode)
+
+
+def prompt_file_rejection(*, stderr=False):
+    diagnostic = json.dumps({"error": "invalid_args",
+                             "message": "unknown option: --prompt-file. minis-scheduled accepts --prompt, --session"})
+    return SimpleNamespace(stdout="" if stderr else diagnostic, stderr=diagnostic if stderr else "", returncode=1)
 
 
 def status(session_id, **fields):
@@ -326,6 +386,12 @@ class MinisAdapterTests(unittest.TestCase):
             completed(created_task("x", "wrong-label", "root")),
             completed(created_task("x", "a2a-msg", "other")),
             completed(created_task("x", "a2a-msg", "root"), returncode=1),
+            completed({"error": "invalid_args", "message": "unknown option: --prompt-file", "created": {"id": "x"}},
+                      returncode=1),
+            completed({"error": "other", "message": "unknown option: --prompt-file"}, returncode=1),
+            SimpleNamespace(stdout=json.dumps(created_task("x", "a2a-msg", "root")),
+                            stderr=prompt_file_rejection().stdout, returncode=1),
+            SimpleNamespace(stdout="unknown option: --prompt-file", stderr="", returncode=1),
             RuntimeError("secret prompt details"),
         ):
             runner = Runner(completed(status("root")), schedule_result)
@@ -336,6 +402,37 @@ class MinisAdapterTests(unittest.TestCase):
             self.assertEqual(len(runner.calls), 2)
             argv = runner.calls[1][0]
             self.assertFalse(Path(argv[argv.index("--prompt-file") + 1]).exists())
+
+    def test_parser_rejection_reuses_the_same_label_and_exact_prompt(self):
+        body = "界" * 2730 + "xy"
+        self.assertEqual(len(body.encode("utf-8")), 8192)
+        for stderr in (False, True):
+            runner = Runner(completed(status("root")), prompt_file_rejection(stderr=stderr),
+                            completed(created_task("task-123", "a2a-msg", "root")))
+            with self.subTest(stderr=stderr):
+                result = minis.invoke({}, {"conversation_id": "root"}, "send", body, "msg", runner=runner)
+            self.assertEqual((result["state"], result["scheduled_task_id"]), ("accepted", "task-123"))
+            first, second = [call[0] for call in runner.calls[1:]]
+            self.assertEqual(first[:-2], second[:-2])
+            self.assertEqual(first[-2], "--prompt-file")
+            self.assertFalse(Path(first[-1]).exists())
+            self.assertEqual(second[-2:], ["--prompt", body])
+
+    def test_oversized_legacy_prompt_is_not_submitted(self):
+        runner = Runner(completed(status("root")), prompt_file_rejection())
+        with self.assertRaises(BridgeError) as caught:
+            minis.invoke({}, {"conversation_id": "root"}, "send", "界" * 2731, "msg", runner=runner)
+        self.assertEqual(caught.exception.state, "not_sent")
+        self.assertIn("8192", str(caught.exception))
+        self.assertEqual(len(runner.calls), 2)
+
+    def test_ambiguous_fallback_never_makes_a_third_attempt(self):
+        runner = Runner(completed(status("root")), prompt_file_rejection(),
+                        completed({"created": {"id": "unverified-task"}}, returncode=1))
+        with self.assertRaises(BridgeError) as caught:
+            minis.invoke({}, {"conversation_id": "root"}, "send", "hello", "msg", runner=runner)
+        self.assertEqual(caught.exception.state, "uncertain")
+        self.assertEqual(len(runner.calls), 3)
 
     def test_unreadable_or_mismatched_status_does_not_prove_session(self):
         for result in (completed({"ok": True, "data": {"title": "some chat"}}),

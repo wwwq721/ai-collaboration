@@ -21,12 +21,12 @@
 
 ## 协议
 
-`GET /collab/dsh/v1/health` 返回协议版本和能力；`GET /collab/dsh/v1/sessions` 返回会话目录；`GET /collab/dsh/v1/sessions/<id>` 返回单个会话状态；`POST /collab/dsh/v1/messages` 投递一条消息。请求必须带 `X-Collab-Token`，只接受本机回环 Host。
+`GET /collab/dsh/v1/health` 返回协议版本和能力。`GET /collab/dsh/v1/sessions` 返回会话目录。`GET /collab/dsh/v1/sessions/<id>` 返回单个会话状态。`POST /collab/dsh/v1/messages` 投递一条消息。请求必须带 `X-Collab-Token`，只接受本机回环 Host。
 
 ## 边界
 
 - 只投递文本；卡片、工具调用和附件不作为来信入口。
-- 不创建会话：`new:本机/dsh` 会被明确拒绝，请先用已有会话的标题或 `chat://` 完整地址。
-- 注入的是用户消息；界面上与用户自己输入的消息同形，靠正文开头的来源框区分。
+- 协作包使用本机 DSH ACP 命令行创建会话和选择模型，通过关闭并恢复同一会话核对保存的模型，再由桥向该会话发送首信。 [新建及模型选项](../../程序修改说明.md#新建对话的位置与权限)
+- 注入的是用户消息。界面上靠来源软件和来源对话两项标识外部来信。
 - 依赖 DSH 的 `sessionController` 与 `webServer` 两个 Host 服务。DSH 升级后需要复核这两个接口。
 - 桥不保存消息内容；令牌只在桥进程和协作包读取的私密文件之间使用，不写日志、不回显。

@@ -143,7 +143,7 @@ def _target_scope(local, peers, scope):
     raise TargetChoice("请将目标写成设备/软件/聊天标题，或使用明确原聊天地址", code="target_scope_required")
 
 
-def resolve_target(local, peers, selector, sender):
+def resolve_target(local, peers, selector, sender, *, create_options=None):
     """Resolve titles once; clear addresses never need a directory lookup."""
     tailnet = local.get("network", {}).get("mode") == "tailnet"
     if tailnet:
@@ -177,9 +177,11 @@ def resolve_target(local, peers, selector, sender):
         if capabilities.get("create_chat_supported") is not True:
             raise TargetChoice(capabilities.get("create_chat_reason") or "该软件暂无可靠的原聊天新建接口",
                                code="create_unsupported")
+        from message_delivery import creation_options
+        options = creation_options(create_options, capabilities)
         peer = peer_from_ref({"device_id": device, "software": software,
                               "conversation_id": str(uuid.uuid4())})
-        return {**peer, "create_chat": True}
+        return {**peer, "create_chat": True, **({"create_options": options} if options else {})}
     parts = selector.split("/", 2)
     if len(parts) == 2:
         scope, query = parts
@@ -589,6 +591,11 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
                 or not 0 < len(lookup_id) <= 128 or not lookup_id.isprintable() or not lookup_id.strip()):
             raise BridgeError("消息编号只用于查询本次发件原聊天的发送状态")
     delivery_mode = request.get("delivery")
+    from message_delivery import creation_options
+    create_options = creation_options(request.get("create_options"))
+    if create_options and (mode != "send" or not native_v2(local)
+                           or not isinstance(request.get("to"), str) or not request["to"].startswith("new:")):
+        raise BridgeError("只有新建原聊天时可选择位置、权限或模型")
     if delivery_mode is not None:
         from message_delivery import validate_delivery
         validate_delivery(delivery_mode, request.get("wait_idle", 0))
@@ -708,7 +715,8 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
                       permit=request.get("permit"), root=root)
     if native_v2(local) and mode != "send" and alias.startswith("new:"):
         raise TargetChoice("查询请使用上次返回的明确聊天地址，不能重新请求新建", code="create_status_needs_address")
-    target = (resolve_target(local, peers, alias, resolve_sender()) if native_v2(local)
+    target = (resolve_target(local, peers, alias, resolve_sender(),
+                             **({"create_options": create_options} if create_options else {})) if native_v2(local)
               else peer_at(peers, alias))
     if managed(local) or message_enabled(local):
         from collaboration_client import central_peer
@@ -828,14 +836,26 @@ def main():
     parser.add_argument("--as", dest="sender")
     parser.add_argument("--wait-idle", type=int, default=0)
     parser.add_argument("--delivery", choices=("insert", "wait"), help="选择向当前轮追加或等当前轮结束")
+    parser.add_argument("--workspace", help="仅用于 new:，目标软件中的已有项目、分组或本机登记目录")
+    parser.add_argument("--permission", help="仅用于 new:，目标软件支持的新聊天权限")
+    parser.add_argument("--model", help="仅用于 new:，目标软件可用的模型编号")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
     request = {}
     try:
+        options = {}
+        if args.workspace is not None:
+            options["workspace"] = args.workspace
+        if args.permission is not None:
+            options["permission"] = args.permission
+        if args.model is not None:
+            options["model"] = args.model
         if args.stdin and args.file is not None:
             raise SendInputError("--stdin 和 --file 只能使用其中一个")
+        if args.stdin and options:
+            raise SendInputError("使用 --stdin 时将新建参数放在 JSON 的 create_options 中")
         if args.attach_codex:
-            if args.stdin or args.file is not None or args.to is not None or args.text is not None or args.sender:
+            if args.stdin or args.file is not None or args.to is not None or args.text is not None or args.sender or options:
                 parser.error("--attach-codex 不接收聊天、正文、文件或来源参数")
             request = {"mode": "attach-codex"}
         elif args.stdin:
@@ -853,6 +873,7 @@ def main():
                        "wait_idle": args.wait_idle, "debug": args.debug,
                        **({"lookup_id": args.message_id} if args.message_id is not None else {}),
                        **({"delivery": args.delivery} if args.delivery is not None else {}),
+                       **({"create_options": options} if options else {}),
                        **({"software": args.software} if args.software else {})}
         result = run(request)
         print(json.dumps(result, ensure_ascii=ascii_only), flush=True)

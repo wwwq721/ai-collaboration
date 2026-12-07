@@ -394,6 +394,7 @@ class NativeReceiverTests(unittest.TestCase):
         self.adapter.deliver.assert_not_called()
 
     def test_capability_control_distinguishes_host_creation_from_network_path(self):
+        self.adapter.create_via_receiver = None
         self.adapter.capabilities.return_value = {"software": "workbuddy", "create_chat_supported": True,
                                                    "network_create_chat_supported": True}
         request = {"state": "control", "control_id": str(uuid.uuid4()), "operation": "capabilities",

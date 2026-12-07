@@ -14,6 +14,7 @@ from workbuddy import BridgeError
 ROOT = Path(__file__).resolve().parent.parent
 _MAX_PARENT_HOPS = 16
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
+_LEGACY_PROMPT_BYTES = 8192
 
 
 def _run(argv, runner, *, root=None, timeout=30):
@@ -54,6 +55,67 @@ def _json_result(result, *, uncertain=False):
         state = "uncertain" if uncertain else "not_sent"
         raise BridgeError("Minis CLI 回执格式不受支持", state)
     return value
+
+
+def _invalid_args_message(result):
+    if getattr(result, "returncode", 0) <= 0:
+        return ""
+    streams = (getattr(result, "stdout", ""), getattr(result, "stderr", ""))
+    outputs = {part.strip() for part in streams if isinstance(part, str) and part.strip()}
+    if len(outputs) != 1:
+        return ""
+    try:
+        raw = outputs.pop()
+        payload = json.loads(raw)
+    except ValueError:
+        if result.returncode == 2 and raw.startswith("minis-scheduled: --model: "):
+            return raw
+        return ""
+    if not isinstance(payload, dict) or set(payload) != {"error", "message"} or payload["error"] != "invalid_args":
+        return ""
+    message = payload["message"]
+    return message if isinstance(message, str) else ""
+
+
+def _prompt_file_rejected(result):
+    """Only the scheduler's argument-parser rejection proves no task was created."""
+    message = _invalid_args_message(result)
+    option = "unknown option: --prompt-file"
+    return message == option or message.startswith(option + ". minis-scheduled accepts ")
+
+
+def _schedule(argv, runner, *, root):
+    try:
+        return _run(argv, runner, root=root)
+    except Exception as error:
+        raise BridgeError("Minis 定时任务结果不明，请核对原任务，勿自动重发", "uncertain") from error
+
+
+def _schedule_prompt(argv, text, runner, *, root):
+    handle, body_path = tempfile.mkstemp(prefix="a2a-body-", suffix=".md")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        result = _schedule([*argv, "--prompt-file", body_path], runner, root=root)
+    finally:
+        try:
+            os.unlink(body_path)
+        except OSError:
+            pass
+    # A confirmed parser refusal is the only result that permits a second call.
+    if _prompt_file_rejected(result):
+        if len(text.encode("utf-8")) > _LEGACY_PROMPT_BYTES:
+            raise BridgeError(f"本机 Minis 不支持 --prompt-file，正文及来源超过 {_LEGACY_PROMPT_BYTES} 字节，未投递")
+        result = _schedule([*argv, "--prompt", text], runner, root=root)
+    if getattr(result, "returncode", 1) != 0:
+        if "--model" in argv:
+            message = _invalid_args_message(result)
+            if (message.startswith(("--model: ", "minis-scheduled: --model: "))
+                    or message == "unknown option: --model"
+                    or message.startswith("unknown option: --model. minis-scheduled accepts ")):
+                raise BridgeError("Minis 未确认该模型可用，未新建")
+        raise BridgeError("Minis 定时任务未返回可确认的接纳结果，请核对后再处理", "uncertain")
+    return _json_result(result, uncertain=True)
 
 
 def _session_record(value):
@@ -256,7 +318,88 @@ def _list_task(list_result, task_id):
     return matches[0], True
 
 
-def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, expired=False, *, root=None):
+def _existing_group(name, runner, *, root=None):
+    result = _run(["minis-sessions-cli", "groups", "--compact"], runner, root=root)
+    payload = _json_result(result)
+    data = payload.get("data", payload)
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if getattr(result, "returncode", 1) or not isinstance(groups, list):
+        raise BridgeError("Minis 未能读取本机已有分组")
+    matches = [group.get("name") for group in groups if isinstance(group, dict)
+               and isinstance(group.get("name"), str) and group["name"].casefold() == name.casefold()]
+    if matches != [name]:
+        raise BridgeError("Minis 分组不存在、名称不精确或存在同名分组")
+
+
+def create_chat(text, message_id, options, runner=subprocess.run, *, root=None):
+    """Queue exactly one native new conversation; the task ID is only for tracking."""
+    from message_delivery import creation_options
+    options = creation_options(options, {"create_options": {"workspace": "group", "model": True}})
+    if not isinstance(message_id, str) or not _SAFE_ID.fullmatch(message_id):
+        raise BridgeError("Minis 创建需要可核对的唯一消息号")
+    if "workspace" in options:
+        try:
+            _existing_group(options["workspace"], runner, root=root)
+        except BridgeError as error:
+            raise BridgeError(str(error), "not_sent") from error
+    label = "a2a-" + message_id
+    argv = ["minis-scheduled", "create", "--target", "new", "--after", "1s", "--label", label]
+    model = options.get("model")
+    if model is not None:
+        if model.startswith(("-", "entry:", "group:")):
+            raise BridgeError("Minis 新建要求具体模型编号，例如当前聊天状态中的 model_name")
+        argv.extend(("--model", model))
+    payload = _schedule_prompt(argv, text, runner, root=root)
+    task, destination = payload.get("created"), payload.get("deliveryTarget")
+    if (not isinstance(task, dict) or not isinstance(destination, dict)
+            or task.get("label") != label or task.get("target") != "NEW_SESSION"
+            or task.get("trigger") != "once" or destination.get("target") != "new"
+            or destination.get("defaulted") is not False or not isinstance(task.get("id"), str)
+            or not _SAFE_ID.fullmatch(task["id"])):
+        raise BridgeError("Minis 新建调度回执无法确认，请勿重发", "uncertain")
+    if model is not None:
+        binding = task.get("model")
+        if not isinstance(binding, str) or (binding != model and not binding.startswith("entry:")):
+            raise BridgeError("Minis 未确认已保存调度模型，请核对原任务，勿重发", "uncertain")
+    return {"scheduled_task_id": task["id"],
+            "receipt": {"state": "queued", "stage": "minis_scheduler", "native_id": task["id"]}}
+
+
+def finish_create(task_id, message_id, options, runner=subprocess.run, *, root=None):
+    listed = _run(["minis-scheduled", "list", "--compact"], runner, root=root)
+    task, _ = _list_task(listed, task_id)
+    if (not task or task.get("label") != "a2a-" + message_id or task.get("target") != "NEW_SESSION"
+            or task.get("trigger") != "once" or task.get("enabled") is not False
+            or type(task.get("firedCount")) is not int or task["firedCount"] != 1
+            or type(task.get("lastFiredAt")) not in (int, float)):
+        return None
+    session_id = task.get("lastResultSessionId")
+    if not isinstance(session_id, str) or not _SAFE_ID.fullmatch(session_id) or session_id == task_id:
+        return None
+    session = _inspect_session(session_id, runner, root=root)
+    if "parent_session_id" in session:
+        raise BridgeError("Minis 新建结果不是原聊天", "uncertain")
+    receipt = {"state": "accepted", "stage": "native_host", "native_id": task_id,
+               "created_conversation_id": session_id}
+    if "model" in options and session.get("model_name") != options["model"]:
+        receipt.update(state="uncertain", stage="relay")
+    group = options.get("workspace")
+    if group is not None and session.get("group") != group:
+        try:
+            _existing_group(group, runner, root=root)
+            if session.get("group") not in (None, ""):
+                raise BridgeError("Minis 新聊天已有分组")
+            result = _run(["minis-sessions-cli", "update", "--id", session_id, "--group", group, "--compact"],
+                          runner, root=root)
+            if (getattr(result, "returncode", 1)
+                    or _inspect_session(session_id, runner, root=root).get("group") != group):
+                raise BridgeError("Minis 未确认新聊天分组")
+        except BridgeError:
+            receipt.update(state="uncertain", stage="relay")
+    return receipt
+
+
+def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, expired=False, *, root=None, new=False):
     """Remove only a finished or expired, uniquely identified A2A one-shot task.
 
     On normal completion, the caller must already know the original message
@@ -296,7 +439,7 @@ def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, ex
     expected_label = "a2a-" + message_id
     fired_count = task.get("firedCount")
     markers_match = (task.get("label") == expected_label
-                     and task.get("target") == "APPEND_TO:" + conversation_id
+                     and task.get("target") == ("NEW_SESSION" if new else "APPEND_TO:" + conversation_id)
                      and task.get("trigger") == "once")
     if not markers_match or isinstance(fired_count, bool) or not isinstance(fired_count, int):
         return {"state": "pending"}
@@ -304,7 +447,7 @@ def cleanup_task(task_id, message_id, conversation_id, runner=subprocess.run, ex
     completed = (task.get("enabled") is False and fired_count >= 1
                  and isinstance(task.get("lastFiredAt"), (int, float))
                  and task.get("lastResultSessionId") == conversation_id)
-    expired_unfired = expired and task.get("enabled") is True and fired_count == 0
+    expired_unfired = not new and expired and task.get("enabled") is True and fired_count == 0
     if not (completed or expired_unfired):
         return {"state": "pending"}
 
@@ -354,33 +497,11 @@ def invoke(local, peer, mode, text="", message_id=None, source="", wait_idle=0,
     if not isinstance(message_id, str) or not _SAFE_ID.fullmatch(message_id):
         raise BridgeError("Minis 原生投递需要有效的唯一消息号")
 
-    label_id = re.sub(r"[^A-Za-z0-9._:-]", "-", message_id)
-    # --prompt carries the body through argv, and the scheduler truncates it at
-    # about 8 KiB in the middle of a UTF-8 sequence. --prompt-file has no such
-    # cap; the file is read when the task is created, so it can go right after.
-    handle, body_path = tempfile.mkstemp(prefix="a2a-body-", suffix=".md")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        argv = [
-            "minis-scheduled", "create", "--target", "follow-up", "--session", target,
-            "--after", "1s", "--label", "a2a-" + label_id, "--prompt-file", body_path,
-        ]
-        # From this point the scheduler may have accepted the task even when the
-        # process exits abnormally or its receipt is unreadable. Never retry here.
-        try:
-            result = _run(argv, runner, root=root)
-        except Exception as error:
-            raise BridgeError("Minis 定时任务结果不明，请核对原任务，勿自动重发", "uncertain") from error
-    finally:
-        try:
-            os.unlink(body_path)
-        except OSError:
-            pass
-    if getattr(result, "returncode", 1) != 0:
-        raise BridgeError("Minis 定时任务未返回可确认的接纳结果，请核对后再处理", "uncertain")
-    payload = _json_result(result, uncertain=True)
-    task_id = _created_task(payload, "a2a-" + label_id, target)
+    label = "a2a-" + message_id
+    argv = ["minis-scheduled", "create", "--target", "follow-up", "--session", target,
+            "--after", "1s", "--label", label]
+    payload = _schedule_prompt(argv, text, runner, root=root)
+    task_id = _created_task(payload, label, target)
     if task_id is None:
         raise BridgeError("Minis 定时任务回执缺少任务号，请核对原任务，勿自动重发", "uncertain")
     return {"state": "accepted", "scheduled_task_id": task_id, "route": "follow-up"}

@@ -100,7 +100,8 @@ class ManagedBridge:
                 or row["instance"] != self.instance or json.loads(row["target_ref"]) != chat_ref(target)):
             raise BridgeError("新建聊天许可缺少当前消息归属")
         token = self.tickets.issue(task_id, target, text, message_id, action, busy,
-                                   ttl=min(660, max(30, wait + 30)), operation=operation, create_marker=marker)
+                                   ttl=min(660, max(30, wait + 30)), operation=operation, create_marker=marker,
+                                   create_options=json.loads(row["create_options"]) if marker and row["create_options"] else None)
         permit = {"ticket": token, "task_id": task_id, "action": action, "allow_busy": busy}
         if operation == "create_chat":
             permit.update(operation=operation, create_marker=marker)

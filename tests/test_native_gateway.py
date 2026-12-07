@@ -210,6 +210,36 @@ class NativeGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.app.app.routes), count)
         self.assertEqual(self.app.app.state.delivery_locks, {})
 
+    async def test_codex_connection_recovery_retires_the_unused_permit_and_retries_once(self):
+        from codex_ipc import CodexAppServer
+        from host_adapters import CodexDesktopUnavailable
+        import a2a_server
+
+        first_permit = []
+        recovery = CodexAppServer()
+        recovery.recover_desktop = AsyncMock(return_value=True)
+
+        async def deliver(root, local, alias, text, task_id, wait_idle, *, permit, codex_server):
+            self.assertIs(codex_server, recovery)
+            if not first_permit:
+                first_permit.append(permit["ticket"])
+                raise CodexDesktopUnavailable("fixture-codex")
+            self.assertNotEqual(permit["ticket"], first_permit[0])
+            self.assertNotIn(first_permit[0], self.app.app.state.bridge.tickets._tickets)
+            return await self.native(root, local, alias, text, task_id, wait_idle, permit=permit)
+
+        await self.life.__aexit__(None, None, None)
+        with patch.object(a2a_server, "native_deliver", deliver), patch("codex_ipc.CodexAppServer", return_value=recovery):
+            self.app = create_app(self.root, "fixture-reconnect", deliver=deliver)
+        self.life = self.app.app.router.lifespan_context(self.app.app)
+        await self.life.__aenter__()
+
+        async with self.sdk(ref(conversation="source")) as (sdk, _):
+            _, task = await self.submit(sdk, ref(conversation="original"))
+            self.assertEqual((await self.terminal(sdk, task.id)).status.state, TaskState.TASK_STATE_COMPLETED)
+        recovery.recover_desktop.assert_awaited_once_with(self.root, "fixture-codex")
+        self.assertEqual(len(self.calls), 1)
+
     async def test_concurrent_targets_share_handler_but_keep_independent_peers(self):
         targets = [ref(conversation=conversation) for conversation in ("first-target", "second-target")]
         for target in targets:
