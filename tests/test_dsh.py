@@ -71,7 +71,8 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(caps["idle_wake"])
         self.assertTrue(caps["safe_native_queue"])
         self.assertFalse(caps["busy_insert_supported"])
-        self.assertFalse(caps["create_chat_supported"])
+        self.assertTrue(caps["create_chat_supported"])
+        self.assertIsNone(caps["create_chat_reason"])
 
     def test_current_chat_reads_session_identity_and_rejects_missing(self):
         self.use(FakeTransport())
@@ -153,6 +154,41 @@ class AdapterTests(unittest.TestCase):
                                              permit={"ticket": "opaque"}))
             consume.assert_called_once()
         self.assertEqual(len(transport.sent), 2)
+
+    def test_create_chat_spends_the_create_permit_and_returns_the_new_address(self):
+        transport = self.use(FakeTransport())
+        transport.created = []
+        transport.create = lambda message_id, text, source, cwd=None, agent_preset=None: (
+            transport.created.append({"message_id": message_id, "text": text, "source": source})
+            or {"sessionId": "session-11111111-2222-3333-4444-555555555555",
+                "state": "accepted", "nativeId": message_id})
+        payload = json.dumps({"message": "首信", "source": "codex",
+                              "source_conversation": "chat://pc/codex/abc"}, ensure_ascii=False)
+        fresh = "00000000-0000-4000-8000-000000000000"
+        with mock.patch("delivery_ticket.consume_local",
+                        return_value={"action": "task", "operation": "create_chat",
+                                      "create_marker": "a" * 32}) as consume:
+            receipt = asyncio.run(self.adapter.deliver(
+                fresh, payload, "msg-create",
+                permit={"ticket": "opaque", "operation": "create_chat"}))
+        self.assertEqual(consume.call_args.kwargs["operation"], "create_chat")
+        self.assertNotIn("session_id", transport.created[0])
+        self.assertEqual(receipt["receipt"], {
+            "state": "accepted", "stage": "native_host", "native_id": "msg-create",
+            "created_conversation_id": "session-11111111-2222-3333-4444-555555555555"})
+        self.assertIn("【A2A 来信", transport.created[0]["text"])
+        # Creation must not probe or wait on an address that does not exist yet.
+        self.assertEqual(transport.sent, [])
+
+    def test_create_receipt_accepts_a_dsh_prefixed_session_id(self):
+        from message_delivery import normalize_receipt
+        receipt = normalize_receipt({"state": "accepted", "stage": "native_host",
+                                     "created_conversation_id": "session-11111111-2222-3333-4444-555555555555"})
+        self.assertEqual(receipt["created_conversation_id"],
+                         "session-11111111-2222-3333-4444-555555555555")
+        with self.assertRaises(BridgeError):
+            normalize_receipt({"state": "accepted", "stage": "native_host",
+                               "created_conversation_id": "session-not-a-uuid"})
 
     def test_permit_for_another_action_is_rejected(self):
         self.use(FakeTransport())

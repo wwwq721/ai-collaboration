@@ -78,7 +78,7 @@
 | `DSH 桥协议版本与本包不匹配，未发送` | 桥与包版本不配对，更新其中一端 |
 | 投递报会话不存在 | 会话编号写错或会话已删；重新取 id |
 | 收据是 `queued` | 目标会话正在跑，桥按队列投递，不是失败 |
-| `new:本机/dsh` 被拒 | 桥不创建会话，请用已有会话的 id 或标题 |
+| `new:本机/dsh` 被拒 | 桥没有登记 `create` 能力：确认插件是当前版本、DSH 已重载，然后 `a2a.ps1 -Mode Stop/Start` 让后台读到新的能力声明 |
 | `--list` 里有设备但清单缺 `dsh` | 该机的桥没登记或令牌文件缺失，按第 3 节核对 |
 | `--list` 完全看不到某台设备 | 那台的私网入口或后台没起来；先查该机 `a2a.ps1 -Mode Status` 和 `tailscale serve status` |
 | 技能列表里没有 `ai-collaboration` | 插件未启用或加载失败；先看插件页状态与 DSH 日志里的 `ai-collaboration-bridge` 警告 |

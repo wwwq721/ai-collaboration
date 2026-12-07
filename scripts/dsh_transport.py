@@ -195,6 +195,26 @@ class DshTransport:
             raise BridgeError("DSH 桥未返回有效收件状态，未确认本次投递", "uncertain")
         return value
 
+    def create(self, message_id, text, source, cwd=None, agent_preset=None):
+        """Create one ordinary Session in the Host and optionally send the first letter."""
+        if not isinstance(message_id, str) or not message_id or len(message_id) > 200:
+            raise BridgeError("DSH 新建聊天需要有效的唯一消息号")
+        if not isinstance(text, str) or not text.strip():
+            raise BridgeError("正文不能为空")
+        payload = {"messageId": message_id, "text": text, "source": source}
+        if cwd is not None:
+            payload["cwd"] = cwd
+        if agent_preset is not None:
+            payload["agentPreset"] = agent_preset
+        value = self._request("POST", "/collab/dsh/v1/sessions", payload)
+        session_id = value.get("sessionId")
+        if not isinstance(session_id, str) or not session_id or len(session_id) > 200:
+            raise BridgeError("DSH 桥没有返回新建聊天的编号，未确认本次投递", "uncertain")
+        if value.get("state") not in {"created", "accepted", "queued"}:
+            raise BridgeError("DSH 桥未返回有效新建状态，未确认本次投递", "uncertain")
+        return {"sessionId": session_id, "state": value["state"],
+                "nativeId": value.get("nativeId") or message_id}
+
 
 def _raise_http(error):
     try:

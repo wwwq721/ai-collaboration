@@ -66,8 +66,9 @@ class DSHAdapter:
             "safe_native_queue": True, "busy_insert_supported": False,
             "current_chat_supported": True, "verify_target_supported": True,
             "find_chats_supported": True, "directory_fields": ["title", "id", "group"],
-            "directory_complete": True, "create_chat_supported": False,
-            "create_chat_reason": "DSH 桥当前不创建会话；请先用已有会话的标题或完整地址",
+            "directory_complete": True, "create_chat_supported": True,
+            "create_chat_fields": ["cwd", "agentPreset"],
+            "create_chat_reason": None,
             "wait_delivery": True,
         }
 
@@ -132,6 +133,9 @@ class DSHAdapter:
                 or chat_id in {"", "0"} or len(chat_id) > 200):
             raise BridgeError("DSH 原聊天编号无效")
         body = self._text(text, source)
+        creating = isinstance(permit, dict) and permit.get("operation") == "create_chat"
+        if creating:
+            return await self._create(chat_id, text, body, message_id, source, permit)
         await asyncio.to_thread(self.verify_target, chat_id)
         if isinstance(wait_idle, bool) or not isinstance(wait_idle, int) or not 0 <= wait_idle <= 600:
             raise BridgeError("等待空闲秒数无效")
@@ -155,6 +159,23 @@ class DSHAdapter:
             receipt = {"state": "accepted", "stage": "native_host",
                        "native_id": result.get("nativeId") or message_id}
         return {"receipt": receipt}
+
+    async def _create(self, chat_id, text, body, message_id, source, permit):
+        """Create one ordinary Session, then deliver the first letter to it."""
+        from delivery_ticket import consume_local
+        claimed = await asyncio.to_thread(
+            consume_local, self.local, permit, self._peer(chat_id), message_id, text,
+            operation="create_chat")
+        if claimed.get("action") != "task":
+            raise BridgeError("后台未许可该 DSH 新建聊天")
+        transport = self._bridge()
+        result = await asyncio.to_thread(
+            transport.create, message_id, body, source or "A2A")
+        self._remember_path()
+        created = result["sessionId"]
+        return {"receipt": {"state": "accepted", "stage": "native_host",
+                            "native_id": result.get("nativeId") or message_id,
+                            "created_conversation_id": created}}
 
     def wait_for_idle(self, chat_id, seconds):
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:

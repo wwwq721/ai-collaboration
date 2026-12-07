@@ -4,8 +4,9 @@
 
 ## 它做什么
 
-- 在本机回环地址上提供四个带令牌的路由：会话目录、单会话状态、投递消息、健康检查。
+- 在本机回环地址上提供五个带令牌的路由：会话目录、新建会话、单会话状态、投递消息、健康检查。
 - 投递时调用 DSH 的 Host 会话服务，把消息作为一条用户消息加入指定原聊天；空闲会话会被唤醒，冷会话会被恢复。
+- 新建会话时调用同一个 Host 服务的 `create`：和人在桌面点「新对话」是同一条路径，建完可以立刻投递首信，回执里带回新会话编号。
 - 按协作包传来的消息号去重，重复投递不会产生第二条消息。
 - 向 DSH 技能目录登记一个 `ai-collaboration` 技能，任何会话都能加载它，看清目标地址格式、发信命令和回执判读，不必由用户转述。
 - 给 DSH 登记一个 `a2a_send` 工具：在 Host 进程里调用协作包的 `send.py`，所以处在受限沙箱里的会话也能发信，返回同一份回执 JSON。
@@ -30,12 +31,12 @@
 
 ## 协议
 
-`GET /collab/dsh/v1/health` 返回协议版本和能力；`GET /collab/dsh/v1/sessions` 返回会话目录；`GET /collab/dsh/v1/sessions/<id>` 返回单个会话状态；`POST /collab/dsh/v1/messages` 投递一条消息。请求必须带 `X-Collab-Token`，只接受本机回环 Host。
+`GET /collab/dsh/v1/health` 返回协议版本和能力（`features.create` 表示能否新建会话）；`GET /collab/dsh/v1/sessions` 返回会话目录；`POST /collab/dsh/v1/sessions` 新建一个会话（可带 `cwd`、`agentPreset`，带 `text` 时同一次调用投递首信并返回 `sessionId`）；`GET /collab/dsh/v1/sessions/<id>` 返回单个会话状态；`POST /collab/dsh/v1/messages` 投递一条消息。请求必须带 `X-Collab-Token`，只接受本机回环 Host。
 
 ## 边界
 
 - 只投递文本；卡片、工具调用和附件不作为来信入口。
-- 不创建会话：`new:本机/dsh` 会被明确拒绝，请先用已有会话的标题或 `chat://` 完整地址。
+- 新建会话只建空白普通会话（可指定 `cwd` 与 `agentPreset`），不建子代理会话、不改权限、不改已有会话的设置；不传 `cwd` 时沿用 DSH 的默认工作目录。
 - 注入的是用户消息；界面上与用户自己输入的消息同形，靠正文开头的来源框区分。
 - 依赖 DSH 的 `sessionController` 与 `webServer` 两个 Host 服务。DSH 升级后需要复核这两个接口。
 - 桥不保存消息内容；令牌只在桥进程和协作包读取的私密文件之间使用，不写日志、不回显。

@@ -528,12 +528,13 @@ export function apply(ctx, rawConfig) {
         dsh: null,
         features: {
           sessions: true, state: true, prompt: true, steer: true,
-          cold_resume: true, dedupe: true, create: false,
+          cold_resume: true, dedupe: true, create: true,
         },
       })
     })
 
     const listSessions = guard(async (req, res) => {
+      if (req.method === 'POST') return createSession(req, res)
       if (req.method !== 'GET') return fail(res, 405, 'method-not-allowed')
       const url = new URL(req.url ?? '/', 'http://localhost')
       const query = (url.searchParams.get('query') ?? '').trim()
@@ -546,6 +547,54 @@ export function apply(ctx, rawConfig) {
         .filter(item => query === '' || item.title.toLowerCase().includes(query.toLowerCase()))
       writeJson(res, 200, { ok: true, complete: true, chats })
     })
+
+    // Create one ordinary Session in the Host, the same call the desktop makes
+    // when a person opens a new chat. The package has no other way in: the GUI's
+    // /api route is behind its own trust check, so a raw host request is 401.
+    const createSession = async (req, res) => {
+      let body
+      try {
+        body = await readJson(req)
+      } catch (error) {
+        return fail(res, 400, error?.message === 'body-too-large' ? 'body-too-large' : 'bad-request')
+      }
+      const { cwd, agentPreset, text, messageId } = body
+      const mode = body.mode === 'steer' ? 'steer' : 'queue'
+      if (cwd !== undefined && (typeof cwd !== 'string' || cwd === '' || cwd.length > 1024
+        || cwd.includes('\u0000'))) {
+        return fail(res, 400, 'invalid-cwd')
+      }
+      if (agentPreset !== undefined && (typeof agentPreset !== 'string' || agentPreset === ''
+        || agentPreset.length > 200)) {
+        return fail(res, 400, 'invalid-agent-preset')
+      }
+      if (text !== undefined && (typeof text !== 'string' || text.trim() === ''
+        || Buffer.byteLength(text) > MAX_BODY)) {
+        return fail(res, 400, 'invalid-text')
+      }
+      if (text !== undefined && (typeof messageId !== 'string'
+        || !/^[A-Za-z0-9._:-]{1,200}$/.test(messageId))) {
+        return fail(res, 400, 'invalid-message-id')
+      }
+      const created = await sessions.create({
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(agentPreset === undefined ? {} : { agentPreset }),
+      }, AbortSignal.timeout(30000))
+      const sessionId = created?.sessionId
+      if (typeof sessionId !== 'string' || sessionId === '') return fail(res, 500, 'create-failed')
+      if (text === undefined) {
+        writeJson(res, 200, { ok: true, sessionId, state: 'created', nativeId: null })
+        return
+      }
+      await sessions.prompt({
+        requestId: messageId,
+        sessionId,
+        mode,
+        content: [{ type: 'text', text }],
+        ...(config.clientTimeZone === undefined ? {} : { clientTimeZone: config.clientTimeZone }),
+      }, AbortSignal.timeout(30000))
+      writeJson(res, 200, { ok: true, sessionId, state: 'accepted', nativeId: messageId, running: false })
+    }
 
     const oneSession = guard(async (req, res) => {
       if (req.method !== 'GET') return fail(res, 405, 'method-not-allowed')

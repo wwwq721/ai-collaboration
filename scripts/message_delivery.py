@@ -82,7 +82,10 @@ def normalize_receipt(value):
     created_id = value.get("created_conversation_id")
     if created_id is not None:
         try:
-            if state not in {"accepted", "uncertain"} or str(uuid.UUID(created_id)) != created_id:
+            # DSH names its sessions "session-<uuid>"; everything else uses the
+            # bare uuid. Both are the host's own address, so keep what it said.
+            bare = created_id[len("session-"):] if isinstance(created_id, str) and created_id.startswith("session-") else created_id
+            if state not in {"accepted", "uncertain"} or str(uuid.UUID(bare)) != bare:
                 raise ValueError()
         except (TypeError, ValueError, AttributeError) as error:
             raise BridgeError("新建聊天回执没有有效的宿主编号", "uncertain") from error

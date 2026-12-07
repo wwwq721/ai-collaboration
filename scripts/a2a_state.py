@@ -249,9 +249,8 @@ class Mailbox:
         if receipt["state"] in {"accepted", "queued"} and not row["issued_at"]:
             raise BridgeError("消息尚未取得实际投递许可")
         created_id = receipt.get("created_conversation_id")
-        if created_id is not None and (row["operation"] != "create_chat" or not row["issued_at"]
-                                      or json.loads(row["target_ref"])[1] != "codex"):
-            raise BridgeError("宿主新建编号未绑定已许可的 Codex 创建请求")
+        if created_id is not None and (row["operation"] != "create_chat" or not row["issued_at"]):
+            raise BridgeError("宿主新建编号未绑定已许可的创建请求")
         if row["created_conversation_id"] and created_id != row["created_conversation_id"]:
             raise BridgeError("宿主新建编号与本次创建回执冲突")
         if receipt["state"] == "waiting" and current != "waiting":

@@ -126,8 +126,7 @@ async def query_receipt(request, job, http=None, *, include_progress=False):
             or result.get("message_id", job["id"]) != job["id"]):
         raise ValueError("receipt does not belong to this target/message")
     receipt = normalize_receipt(result)
-    if receipt.get("created_conversation_id") and (job["peer"].get("create_chat") is not True
-                                                   or _message_target(job["peer"])[1] != "codex"):
+    if receipt.get("created_conversation_id") and job["peer"].get("create_chat") is not True:
         raise ValueError("receipt changed the original target")
     if include_progress:
         receipt.update(activity_fields(result, matched_request=(
