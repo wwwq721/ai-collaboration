@@ -292,7 +292,10 @@ function registerSendTool(ctx, root, config) {
           }
         }
       }
-      const result = await sendThroughPackage(root, sessionId, { to, text, waitIdle })
+      // Only forward a wait the caller actually asked for. Passing a default 0
+      // would turn every send into an explicit queue request, which peers that
+      // predate that wire choice reject instead of treating as "do not wait".
+      const result = await sendThroughPackage(root, sessionId, { to, text, waitIdle: args?.waitIdle })
       if (result && result.state === 'not_sent' && !centerRunning(root)) {
         return {
           ...result,
