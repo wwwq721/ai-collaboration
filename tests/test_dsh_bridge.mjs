@@ -24,6 +24,7 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
   fs.writeFileSync(tokenFile, token)
   const { apply } = await import(pathToFileURL(copy))
   const handlers = new Map()
+  const prefixes = new Map()
   const calls = []
   const rows = [{ id: 'existing', title: '已有位置', path: root, sessionIds: [] }]
   const session = { permission: 'default', model: null }
@@ -34,8 +35,9 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
   const services = {
     webServer: {
       register({ kind, path, handler }) {
-        if (kind === 'exact') handlers.set(path, handler)
-        return () => handlers.delete(path)
+        const routes = kind === 'exact' ? handlers : prefixes
+        routes.set(path, handler)
+        return () => routes.delete(path)
       },
       getOrigin() { return null },
     },
@@ -82,7 +84,8 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
     const url = '/collab/dsh/v1/' + suffix
     Object.assign(req, { method, url, headers: { host: '127.0.0.1', 'x-collab-token': token } })
     let status, value
-    await handlers.get(url)(req, {
+    const handler = handlers.get(url) ?? [...prefixes].find(([prefix]) => url.startsWith(prefix + '/'))?.[1]
+    await handler(req, {
       writeHead(code) { status = code },
       end(text) { value = JSON.parse(text) },
     })
@@ -124,4 +127,18 @@ test('the DSH bridge admits an explicit steer in the active chat', async t => {
   const result = await request('POST', 'messages', { sessionId: id, text: '追加', messageId: 'fixture-4', mode: 'steer' })
   assert.equal(result.value.state, 'accepted')
   assert.deepEqual(calls, [['prompt', 'steer', 'default']])
+})
+
+test('by-id queries and delivery resolve only the named conversation', async t => {
+  const { request, calls } = await fixture(t)
+  const bare = id.slice('session-'.length)
+  const lookup = await request('GET', 'sessions/' + bare)
+  assert.equal(lookup.value.sessionId, id)
+  const undefinedTarget = await request('POST', 'messages', { sessionId: 'missing', registeredSession: id,
+    messageId: 'fixture-5', text: '不得改投' })
+  assert.equal(undefinedTarget.status, 404)
+  assert.equal(calls.length, 0)
+  const routed = await request('POST', 'messages', { sessionId: bare, messageId: 'fixture-6', text: '正文' })
+  assert.equal(routed.value.state, 'queued')
+  assert.deepEqual(calls, [['prompt', 'queue', 'default']])
 })

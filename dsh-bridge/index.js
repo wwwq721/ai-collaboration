@@ -211,7 +211,7 @@ async function loopbackSend(endpoint, payload) {
   return { state: 'uncertain' }
 }
 
-function registerSendTool(ctx, root, config) {
+function registerSendTool(ctx, root, config, sessions) {
   if (root === null) {
     console.warn('[ai-collaboration-bridge] package root unknown; send tool not registered')
     return
@@ -270,13 +270,17 @@ function registerSendTool(ctx, root, config) {
         waitIdle = args.waitIdle
       }
       const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
-      if (waitIdle === 0 && sessionId !== undefined && args.create_options === undefined) {
+      const caller = sessionId === undefined ? null : await findSession(sessions, sessionId).catch(() => null)
+      if (!caller || !isOrdinaryRoot(caller)) {
+        return { state: 'not_sent', error: '未核验 DSH 发件原聊天' }
+      }
+      if (waitIdle === 0 && args.create_options === undefined) {
         const identity = localIdentity(root)
         const targetSession = localTarget(to, identity)
         const endpoint = targetSession === null ? null : bridgeEndpoint(config)
         if (endpoint !== null) {
           const messageId = randomUUID()
-          const from = 'chat://' + identity.deviceId + '/dsh/' + sessionId
+          const from = 'chat://' + identity.deviceId + '/dsh/' + caller.sessionId
           const letter = '来源　dsh\n来源对话　' + from + '\n\n' + text
           const data = await loopbackSend(endpoint, {
             messageId,
@@ -303,7 +307,7 @@ function registerSendTool(ctx, root, config) {
       // Only forward a wait the caller actually asked for. Passing a default 0
       // would turn every send into an explicit queue request, which peers that
       // predate that wire choice reject instead of treating as "do not wait".
-      const result = await sendThroughPackage(root, sessionId, {
+      const result = await sendThroughPackage(root, caller.sessionId, {
         to, text, waitIdle: args?.waitIdle, create_options: args.create_options,
       })
       if (result && result.state === 'not_sent' && !centerRunning(root)) {
@@ -475,6 +479,19 @@ function isOrdinaryRoot(summary) {
   return summary?.origin !== 'subagent'
 }
 
+const SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+async function findSession(controller, id) {
+  const result = await controller.list({}, AbortSignal.timeout(15000))
+  const rows = Array.isArray(result?.items) ? result.items : []
+  const exact = rows.filter(item => item?.sessionId === id)
+  if (exact.length) return exact.length === 1 ? exact[0] : null
+  const bare = id.replace(/^session-/, '')
+  if (!SESSION_UUID.test(bare)) return null
+  const matches = rows.filter(item => item?.sessionId === bare || item?.sessionId === `session-${bare}`)
+  return matches.length === 1 ? matches[0] : null
+}
+
 function errorStatus(error) {
   const code = typeof error?.code === 'string' ? error.code : ''
   if (code === 'session/not-found') return 404
@@ -542,7 +559,6 @@ export function apply(ctx, rawConfig) {
   const config = defaults(rawConfig)
   const root = packageRoot()
   registerSkill(ctx, root)
-  registerSendTool(ctx, root, config)
   let token
   try {
     token = loadToken(config.tokenFile)
@@ -566,6 +582,7 @@ export function apply(ctx, rawConfig) {
       console.error('[ai-collaboration-bridge] required Host services unavailable')
       return
     }
+    registerSendTool(injected, root, config, sessions)
     const origin = (() => {
       try {
         return webServer.getOrigin()
@@ -758,12 +775,10 @@ export function apply(ctx, rawConfig) {
       const prefix = '/collab/dsh/v1/sessions/'
       const raw = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : ''
       if (raw === '' || raw.includes('/')) return fail(res, 404, 'session-not-found')
-      const sessionId = decodeURIComponent(raw)
-      const listed = await sessions.list({}, AbortSignal.timeout(15000))
-      const items = Array.isArray(listed?.items) ? listed.items : []
-      const summary = items.find(item => item.sessionId === sessionId)
-      if (summary === undefined) return fail(res, 404, 'session-not-found')
+      const summary = await findSession(sessions, decodeURIComponent(raw))
+      if (!summary) return fail(res, 404, 'session-not-found')
       if (!isOrdinaryRoot(summary)) return fail(res, 409, 'subagent-session')
+      const sessionId = summary.sessionId
       const state = await sessions.state({ sessionId }, AbortSignal.timeout(15000))
       writeJson(res, 200, {
         ok: true,
@@ -785,23 +800,22 @@ export function apply(ctx, rawConfig) {
         return fail(res, 400, error?.message === 'body-too-large' ? 'body-too-large' : 'bad-request')
       }
       const messageId = body.messageId
-      const sessionId = body.sessionId
+      const requestedSession = body.sessionId
       const text = body.text
       const mode = body.mode === 'steer' ? 'steer' : 'queue'
       if (typeof messageId !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(messageId)) {
         return fail(res, 400, 'invalid-message-id')
       }
-      if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200) {
+      if (typeof requestedSession !== 'string' || requestedSession === '' || requestedSession.length > 200) {
         return fail(res, 400, 'invalid-session-id')
       }
       if (typeof text !== 'string' || text.trim() === '' || Buffer.byteLength(text) > MAX_BODY) {
         return fail(res, 400, 'invalid-text')
       }
-      const listed = await sessions.list({}, AbortSignal.timeout(15000))
-      const items = Array.isArray(listed?.items) ? listed.items : []
-      const summary = items.find(item => item.sessionId === sessionId)
-      if (summary === undefined) return fail(res, 404, 'session-not-found')
+      const summary = await findSession(sessions, requestedSession)
+      if (!summary) return fail(res, 404, 'session-not-found')
       if (!isOrdinaryRoot(summary)) return fail(res, 409, 'subagent-session')
+      const sessionId = summary.sessionId
       const before = await sessions.state({ sessionId }, AbortSignal.timeout(15000))
       const running = before?.running === true
       await sessions.prompt({

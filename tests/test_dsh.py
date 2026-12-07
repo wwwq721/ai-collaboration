@@ -152,6 +152,15 @@ class AdapterTests(unittest.TestCase):
                 asyncio.run(self.adapter.deliver("session-a", "正文", message_id, wait_idle=0, permit={"ticket": "test"}))
         self.assertEqual([item["mode"] for item in transport.sent], ["steer", "queue"])
 
+    def test_current_chat_uses_the_verified_native_uuid_spelling(self):
+        bare = "11111111-2222-4333-8444-555555555555"
+        native_id = "session-" + bare
+        transport = self.use(FakeTransport())
+        transport.session = lambda _: {"sessionId": native_id, "exists": True}
+        self.assertEqual(self.adapter.current_chat({"DSH_SESSION_ID": bare}), native_id)
+        with self.assertRaises(BridgeError):
+            self.adapter.current_chat({"DSH_SESSION_ID": "other-chat"})
+
     def test_workspace_that_the_desktop_did_not_open_stays_uncertain(self):
         from uuid import uuid4
         assigned = "session-" + str(uuid4())

@@ -14,6 +14,18 @@ from workbuddy import BridgeError
 
 
 _MESSAGE_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
+
+
+def _same_session(first, second):
+    if not isinstance(second, str):
+        return False
+    if first == second:
+        return True
+    bare = first.removeprefix("session-")
+    try:
+        return str(uuid.UUID(bare)) == bare == second.removeprefix("session-")
+    except ValueError:
+        return False
 MAX_BODY_BYTES = 65536
 
 
@@ -226,8 +238,7 @@ class DSHAdapter:
         session_id = environ.get("DSH_SESSION_ID")
         if not isinstance(session_id, str) or not session_id.strip():
             raise BridgeError("未识别到本次调用的 DSH 原聊天")
-        self.verify_target(session_id.strip())
-        return session_id.strip()
+        return self.verify_target(session_id.strip())["conversation_id"]
 
     def find_chats(self, query=""):
         transport = self._bridge()
@@ -241,9 +252,12 @@ class DSHAdapter:
             info = self._bridge().session(chat_id)
         except BridgeError:
             raise
+        native_id = info.get("sessionId")
+        if info.get("exists") is not True or not _same_session(chat_id, native_id):
+            raise BridgeError("DSH 未核验目标原聊天，未发送")
         if info.get("origin") == "subagent":
             raise BridgeError("DSH 子代理会话不是原聊天，未发送")
-        verified = self._peer(chat_id)
+        verified = self._peer(native_id)
         verified["exists"] = True
         if isinstance(info.get("title"), str) and info["title"]:
             verified["title"] = info["title"]
@@ -389,9 +403,10 @@ class DSHAdapter:
         try:
             session = await asyncio.to_thread(bridge.session, assigned)
             directory = await asyncio.to_thread(bridge.sessions)
-            matches = [item for item in directory["chats"] if item.get("sessionId") == assigned]
+            native_id = session.get("sessionId")
+            matches = [item for item in directory["chats"] if item.get("sessionId") == native_id]
             native_cwd = matches[0].get("cwd") if len(matches) == 1 else None
-            if (session.get("sessionId") != assigned or session.get("exists") is not True
+            if (not _same_session(assigned, native_id) or session.get("exists") is not True
                     or session.get("origin") == "subagent" or not isinstance(native_cwd, str)
                     or Path(native_cwd).resolve() != Path(cwd)):
                 raise BridgeError("DSH 桌面未核验新聊天的实际目录")
@@ -407,9 +422,10 @@ class DSHAdapter:
         try:
             session = self._bridge().session(assigned)
             directory_listing = self._bridge().sessions()
-            matches = [item for item in directory_listing["chats"] if item.get("sessionId") == assigned]
+            native_id = session.get("sessionId")
+            matches = [item for item in directory_listing["chats"] if item.get("sessionId") == native_id]
             native_cwd = matches[0].get("cwd") if len(matches) == 1 else None
-            if (session.get("sessionId") != assigned or session.get("exists") is not True
+            if (not _same_session(assigned, native_id) or session.get("exists") is not True
                     or session.get("origin") == "subagent" or not isinstance(native_cwd, str)
                     or Path(native_cwd).resolve() != Path(directory).resolve()):
                 raise BridgeError("DSH 桌面未核验新聊天的实际目录")

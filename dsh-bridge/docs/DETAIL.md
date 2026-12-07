@@ -33,6 +33,8 @@
 
 `GET /collab/dsh/v1/health` 返回协议版本和能力。`features` 中的 `workspace`、`create_workspace`、`read_only` 和 `session_model` 对应宿主当前提供的选项。`POST /collab/dsh/v1/sessions` 接受工作区名称或编号、`new:名称`、会话模型与 `read-only`。已有 `cwd`、`agentPreset` 适用原调用。只有核对归属和请求设置之后才提交首信。`GET /collab/dsh/v1/sessions` 返回会话目录，`GET /collab/dsh/v1/sessions/<id>` 返回单个会话状态。`POST /collab/dsh/v1/messages` 投递一条消息。请求必须带 `X-Collab-Token`，只接受本机回环 Host。
 
+单条查询和投递从宿主实时目录解析请求中的目标编号。DSH 的 UUID 可带 `session-` 前缀，也可省略。发件工具从宿主取得并核验调用者的原聊天，再交由协作包封装来源，正文保留原样。
+
 ## 边界
 
 - 只投递文本；卡片、工具调用和附件不作为来信入口。
