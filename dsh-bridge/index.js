@@ -6,7 +6,7 @@
  * message. It owns no business state: DSH's own Session service remains the
  * source of truth for sessions, titles, queueing and idempotency.
  */
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -157,7 +157,59 @@ function centerRunning(root) {
   }
 }
 
-function registerSendTool(ctx, root) {
+function bridgeEndpoint(config) {
+  try {
+    const state = JSON.parse(fs.readFileSync(config.stateFile, 'utf8'))
+    const token = fs.readFileSync(config.tokenFile, 'utf8').trim()
+    if (typeof state?.base_url !== 'string' || token === '') return null
+    return { baseUrl: state.base_url.replace(/\/+$/, ''), token }
+  } catch {
+    return null
+  }
+}
+
+function localIdentity(root) {
+  try {
+    const raw = fs.readFileSync(path.join(root, 'local.json'), 'utf8')
+    const local = JSON.parse(raw.replace(/^\uFEFF/, ''))
+    const names = new Set([local.device_id, local.tailnet_alias]
+      .filter(value => typeof value === 'string' && value !== ''))
+    if (typeof local.device_id !== 'string' || local.device_id === '') return null
+    return { deviceId: local.device_id, names }
+  } catch {
+    return null
+  }
+}
+
+/** Return the target conversation id when it names an existing local DSH session. */
+function localTarget(to, identity) {
+  if (identity === null) return null
+  const full = /^chat:\/\/([^/]+)\/dsh\/(.+)$/.exec(to)
+  if (full !== null) {
+    const device = full[1]
+    if (device !== identity.deviceId && !identity.names.has(device)) return null
+    return full[2]
+  }
+  const short = /^(?:本机|this)\/dsh\/(.+)$/.exec(to)
+  return short === null ? null : short[1]
+}
+
+async function loopbackSend(endpoint, payload) {
+  try {
+    const response = await fetch(endpoint.baseUrl + '/collab/dsh/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-collab-token': endpoint.token },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(35000),
+    })
+    if (!response.ok) return null
+    return await response.json()
+  } catch {
+    return null
+  }
+}
+
+function registerSendTool(ctx, root, config) {
   if (root === null) {
     console.warn('[ai-collaboration-bridge] package root unknown; send tool not registered')
     return
@@ -208,6 +260,33 @@ function registerSendTool(ctx, root) {
         waitIdle = args.waitIdle
       }
       const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
+      if (waitIdle === 0 && sessionId !== undefined) {
+        const identity = localIdentity(root)
+        const targetSession = localTarget(to, identity)
+        const endpoint = targetSession === null ? null : bridgeEndpoint(config)
+        if (endpoint !== null) {
+          const messageId = randomUUID()
+          const from = 'chat://' + identity.deviceId + '/dsh/' + sessionId
+          const letter = '【AI 来信，来自 ' + from + '，回信给 ' + from + '】\n' + text
+          const data = await loopbackSend(endpoint, {
+            messageId,
+            sessionId: targetSession,
+            text: letter,
+            mode: 'queue',
+          })
+          if (data !== null && data.ok === true) {
+            return {
+              state: typeof data.state === 'string' ? data.state : 'accepted',
+              to,
+              stage: 'native_host',
+              route: 'loopback',
+              message_id: messageId,
+              native_id: typeof data.nativeId === 'string' ? data.nativeId : messageId,
+              running: data.running === true,
+            }
+          }
+        }
+      }
       const result = await sendThroughPackage(root, sessionId, { to, text, waitIdle })
       if (result && result.state === 'not_sent' && !centerRunning(root)) {
         return {
@@ -390,7 +469,7 @@ export function apply(ctx, rawConfig) {
   const config = defaults(rawConfig)
   const root = packageRoot()
   registerSkill(ctx, root)
-  registerSendTool(ctx, root)
+  registerSendTool(ctx, root, config)
   let token
   try {
     token = loadToken(config.tokenFile)
@@ -546,3 +625,4 @@ export function apply(ctx, rawConfig) {
     }
   })
 }
+

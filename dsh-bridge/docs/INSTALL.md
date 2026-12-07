@@ -68,7 +68,7 @@
 
 技能验收：在任意 DSH 会话里查看技能列表，应看到 `ai-collaboration`；让它加载后，正文里的“包目录”应是本包的真实绝对路径，且不残留 `{{package_root}}` 字样。技能不在列表里时，先确认插件是启用状态，再重载插件；桥的登记文件和 `/health` 检查与技能无关，可以分开判断。
 
-工具验收：在 DSH 会话里直接调用 `a2a_send`（`to` 填本机另一个会话的 `chat://…/dsh/<会话编号>`，`text` 填测试正文），应返回一行回执 JSON，而不是模型请求报 `Invalid schema for function 'a2a_send'`。出现后者说明插件版本太旧，换成当前目录里的 `dsh-bridge`。
+工具验收：在 DSH 会话里直接调用 `a2a_send`（`to` 填本机另一个会话的 `chat://…/dsh/<会话编号>`，`text` 填测试正文），应返回一行回执 JSON，而不是模型请求报 `Invalid schema for function 'a2a_send'`。目标是本机会话时回执带 `route: "loopback"`，表示走的是同机快路径、没经过协作包中心；出现 `Invalid schema` 说明插件版本太旧，换成当前目录里的 `dsh-bridge`。
 
 ## 6. 常见失败
 

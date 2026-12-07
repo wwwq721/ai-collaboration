@@ -1,6 +1,6 @@
 {
   "name": "ai-collaboration-dsh-bridge",
-  "version": "2026.12.7-dsh-bridge",
+  "version": "2026.12.8-dsh-bridge",
   "private": true,
   "description": "Local bridge that lets the ai-collaboration package deliver messages into DSH original chats.",
   "type": "module",
@@ -27,4 +27,5 @@
     "dsh": ">=0.2.2-rc.1"
   }
 }
+
 
