@@ -845,6 +845,16 @@ def main():
             request = json.load(sys.stdin)
             if not isinstance(request, dict):
                 raise BridgeError("请求应为对象")
+            # The JSON body carries the business request; flags still apply to
+            # the process that relays it, so a caller can turn on debug or ask
+            # for the queue without repeating them in the body.
+            for key, value in (("debug", args.debug), ("queue", args.queue)):
+                if value:
+                    request.setdefault(key, value)
+            if args.wait_idle:
+                request.setdefault("wait_idle", args.wait_idle)
+            if args.delivery is not None:
+                request.setdefault("delivery", args.delivery)
         else:
             if args.file is None:
                 _validate_windows_positional_body(args.text)
