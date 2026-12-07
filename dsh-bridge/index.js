@@ -141,7 +141,7 @@ function sendThroughPackage(root, sessionId, request) {
       resolve({ state: 'not_sent', error: detail ?? ('send.py 退出码 ' + code) })
     })
     child.stdin.on('error', () => {})
-    child.stdin.end(JSON.stringify({ to: request.to, text: request.text }))
+    child.stdin.end(JSON.stringify({ to: request.to, text: request.text, create_options: request.create_options }))
   })
 }
 
@@ -234,7 +234,15 @@ function registerSendTool(ctx, root, config) {
         },
         waitIdle: {
           type: 'number',
-          description: '省略或 0 时不等目标空闲、直接排队；正数表示最多等这么多秒。',
+          description: '可省略以使用默认投递；正数表示最多等这么多秒。',
+        },
+        create_options: {
+          type: 'object',
+          description: '仅在用 new: 开新聊天时填写所需选项。',
+          properties: {
+            workspace: { type: 'string' }, model: { type: 'string' }, permission: { type: 'string' },
+          },
+          additionalProperties: false,
         },
       },
       required: ['to', 'text'],
@@ -262,7 +270,7 @@ function registerSendTool(ctx, root, config) {
         waitIdle = args.waitIdle
       }
       const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
-      if (waitIdle === 0 && sessionId !== undefined) {
+      if (waitIdle === 0 && sessionId !== undefined && args.create_options === undefined) {
         const identity = localIdentity(root)
         const targetSession = localTarget(to, identity)
         const endpoint = targetSession === null ? null : bridgeEndpoint(config)
@@ -274,7 +282,7 @@ function registerSendTool(ctx, root, config) {
             messageId,
             sessionId: targetSession,
             text: letter,
-            mode: 'queue',
+            mode: 'steer',
           })
           if (data?.state === 'uncertain') {
             return { state: 'uncertain', stage: 'relay', message_id: messageId }
@@ -295,7 +303,9 @@ function registerSendTool(ctx, root, config) {
       // Only forward a wait the caller actually asked for. Passing a default 0
       // would turn every send into an explicit queue request, which peers that
       // predate that wire choice reject instead of treating as "do not wait".
-      const result = await sendThroughPackage(root, sessionId, { to, text, waitIdle: args?.waitIdle })
+      const result = await sendThroughPackage(root, sessionId, {
+        to, text, waitIdle: args?.waitIdle, create_options: args.create_options,
+      })
       if (result && result.state === 'not_sent' && !centerRunning(root)) {
         return {
           ...result,
@@ -473,6 +483,61 @@ function errorStatus(error) {
   return 500
 }
 
+function workspaceRegistry(ctx) {
+  const registry = ctx.get('workspaceRegistry')
+  return typeof registry?.list === 'function' && typeof registry.get === 'function' ? registry : null
+}
+
+function readOnlyPreset(ctx, controller) {
+  const presets = ctx.get('permissionPresets')
+  if (typeof controller.resolveAgent !== 'function' || typeof presets?.resolve !== 'function'
+    || typeof presets.set !== 'function' || typeof presets.current !== 'function') return null
+  try {
+    const spec = presets.resolve('read-only')
+    return spec?.sandbox === 'read-only' && spec?.approval === 'never' ? presets : null
+  } catch {
+    return null
+  }
+}
+
+function hasModelSelection(ctx, controller) {
+  const llm = ctx.get('llm')
+  return typeof controller.resolveAgent === 'function' && typeof llm?.listProviders === 'function'
+    && typeof llm.listModels === 'function' && typeof llm.resolveCallConfig === 'function'
+}
+
+async function modelSelection(llm, requested) {
+  const signal = AbortSignal.timeout(15000)
+  const groups = await Promise.all(llm.listProviders().map(async ({ id: provider }) => {
+    const models = await llm.listModels(provider)
+    return models.flatMap(({ id: model }) => requested === model || requested === `${provider}/${model}`
+      ? [{ provider, model }] : [])
+  }))
+  const matches = groups.flat()
+  if (matches.length !== 1) return null
+  const { provider, model } = matches[0]
+  const resolved = await llm.resolveCallConfig(matches[0], signal)
+  return resolved?.provider === provider && resolved?.model === model ? { provider, model } : null
+}
+
+function makeWorkspaceDirectory(root, title) {
+  let parent = fs.realpathSync.native(root)
+  for (const part of ['runtime', 'dsh-workspaces']) {
+    const directory = path.join(parent, part)
+    try {
+      fs.mkdirSync(directory, { mode: 0o700 })
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+    }
+    if (path.relative(directory, fs.realpathSync.native(directory)) !== '') throw new Error('unexpected workspace root')
+    parent = directory
+  }
+  // Two concurrent requests for the same title cannot both create its directory.
+  const directory = path.join(parent, digest(title).toString('hex').slice(0, 24))
+  fs.mkdirSync(directory, { mode: 0o700 })
+  return directory
+}
+
 export function apply(ctx, rawConfig) {
   const config = defaults(rawConfig)
   const root = packageRoot()
@@ -490,7 +555,10 @@ export function apply(ctx, rawConfig) {
     console.error('[ai-collaboration-bridge] ctx.inject unavailable; bridge not mounted')
     return
   }
-  inject.call(ctx, ['webServer', 'sessionController'], (injected) => {
+  inject.call(ctx, {
+    required: ['webServer', 'sessionController'],
+    optional: ['workspaceRegistry', 'permissionPresets', 'llm'],
+  }, (injected) => {
     const webServer = injected.get('webServer')
     const sessions = injected.get('sessionController')
     if (webServer === undefined || typeof webServer.register !== 'function'
@@ -537,6 +605,10 @@ export function apply(ctx, rawConfig) {
         features: {
           sessions: true, state: true, prompt: true, steer: true,
           cold_resume: true, dedupe: true, create: typeof sessions.create === 'function',
+          workspace: workspaceRegistry(injected) !== null,
+          create_workspace: root !== null && typeof workspaceRegistry(injected)?.create === 'function',
+          read_only: readOnlyPreset(injected, sessions) !== null,
+          session_model: hasModelSelection(injected, sessions),
         },
       })
     })
@@ -567,7 +639,7 @@ export function apply(ctx, rawConfig) {
       } catch (error) {
         return fail(res, 400, error?.message === 'body-too-large' ? 'body-too-large' : 'bad-request')
       }
-      const { cwd, agentPreset, text, messageId } = body
+      const { cwd, agentPreset, text, messageId, workspace, permission, model } = body
       const mode = body.mode === 'steer' ? 'steer' : 'queue'
       if (cwd !== undefined && (typeof cwd !== 'string' || cwd === '' || cwd.length > 1024
         || cwd.includes('\u0000'))) {
@@ -577,6 +649,11 @@ export function apply(ctx, rawConfig) {
         || agentPreset.length > 200)) {
         return fail(res, 400, 'invalid-agent-preset')
       }
+      if ([workspace, model].some(value => value !== undefined && (typeof value !== 'string'
+        || value === '' || value !== value.trim() || value.length > 200 || /[\u0000-\u001f\u007f]/.test(value)))
+        || (cwd !== undefined && workspace !== undefined)) {
+        return fail(res, 400, 'DSH 新聊天位置或模型格式无效')
+      }
       if (text !== undefined && (typeof text !== 'string' || text.trim() === ''
         || Buffer.byteLength(text) > MAX_BODY)) {
         return fail(res, 400, 'invalid-text')
@@ -585,12 +662,76 @@ export function apply(ctx, rawConfig) {
         || !/^[A-Za-z0-9._:-]{1,200}$/.test(messageId))) {
         return fail(res, 400, 'invalid-message-id')
       }
-      const created = await sessions.create({
-        ...(cwd === undefined ? {} : { cwd }),
-        ...(agentPreset === undefined ? {} : { agentPreset }),
-      }, AbortSignal.timeout(30000))
-      const sessionId = created?.sessionId
-      if (typeof sessionId !== 'string' || sessionId === '') return fail(res, 500, 'create-failed')
+      const preset = permission === 'read-only' ? readOnlyPreset(injected, sessions) : null
+      if (permission !== undefined && !preset) {
+        return fail(res, 400, 'DSH 宿主没有可核验的只读且禁止提权预设，未创建')
+      }
+      let selection
+      if (model !== undefined) {
+        if (!hasModelSelection(injected, sessions)) return fail(res, 400, 'DSH 未提供会话级模型选择')
+        selection = await modelSelection(injected.get('llm'), model).catch(() => null)
+        if (!selection) return fail(res, 400, 'DSH 模型未能唯一核验，未创建')
+      }
+      const registry = workspace === undefined ? null : workspaceRegistry(injected)
+      if (workspace !== undefined && registry === null) return fail(res, 400, 'DSH 未提供宿主工作区目录')
+      const newWorkspace = workspace?.startsWith('new:') === true
+      const requestedName = newWorkspace ? workspace.slice(4) : workspace
+      const workspaces = registry?.list() ?? []
+      const matches = workspaces.filter(entry => entry.id === requestedName || entry.title === requestedName)
+      if (newWorkspace && (!root || typeof registry.create !== 'function' || !requestedName
+        || requestedName.startsWith('-') || requestedName !== requestedName.trim())) {
+        return fail(res, 400, 'DSH 新建工作区不可用或名称无效')
+      }
+      if (workspace !== undefined && (newWorkspace ? matches.length !== 0 : matches.length !== 1)) {
+        return fail(res, 409, 'DSH 工作区名称冲突、含糊或不存在，未创建')
+      }
+      let selectedWorkspace = matches[0]
+      let sessionId
+      try {
+        if (newWorkspace) {
+          const directory = makeWorkspaceDirectory(root, requestedName)
+          selectedWorkspace = await registry.create(directory, requestedName)
+          if (selectedWorkspace?.title !== requestedName || path.relative(directory, selectedWorkspace.path) !== '') {
+            throw new Error('unconfirmed workspace creation')
+          }
+        }
+        if (workspace !== undefined && (typeof selectedWorkspace?.id !== 'string' || !selectedWorkspace.id)) {
+          throw new Error('unconfirmed workspace identity')
+        }
+        const created = await sessions.create({
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(selectedWorkspace === undefined ? {} : { workspaceId: selectedWorkspace.id }),
+          ...(agentPreset === undefined ? {} : { agentPreset }),
+        }, AbortSignal.timeout(30000))
+        sessionId = created?.sessionId
+        if (typeof sessionId !== 'string' || !sessionId) throw new Error('unknown session identity')
+        if (selectedWorkspace && registry.get(selectedWorkspace.id)?.sessionIds?.includes(sessionId) !== true) {
+          throw new Error('unconfirmed workspace membership')
+        }
+        if (preset || selection) {
+          const { agent } = await sessions.resolveAgent(sessionId)
+          if (agent?.id !== sessionId || !agent.session) throw new Error('unconfirmed native session')
+          if (preset) {
+            // Resolve the approved bundle again before changing this one Session.
+            const currentPreset = readOnlyPreset(injected, sessions)
+            if (!currentPreset) throw new Error('read-only preset changed')
+            currentPreset.set(agent.session, 'read-only')
+            if (currentPreset.current(agent.session) !== 'read-only') throw new Error('read-only preset unconfirmed')
+          }
+          if (selection) {
+            // The controller's selectModel also changes the user default. The Agent only records its own choice.
+            agent.model.select(selection)
+            const effective = agent.model.current()
+            if (effective?.provider !== selection.provider || effective?.model !== selection.model) {
+              throw new Error('model selection unconfirmed')
+            }
+          }
+        }
+      } catch {
+        if (!sessionId || typeof sessionId !== 'string') return fail(res, 500, 'DSH 未确认创建结果', 'uncertain')
+        writeJson(res, 200, { ok: true, sessionId, state: 'created', nativeId: null })
+        return
+      }
       if (text === undefined) {
         writeJson(res, 200, { ok: true, sessionId, state: 'created', nativeId: null })
         return
@@ -672,7 +813,7 @@ export function apply(ctx, rawConfig) {
       }, AbortSignal.timeout(30000))
       writeJson(res, 200, {
         ok: true,
-        state: running ? 'queued' : 'accepted',
+        state: running && mode === 'queue' ? 'queued' : 'accepted',
         nativeId: messageId,
         running,
       })

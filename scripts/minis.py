@@ -318,7 +318,7 @@ def _list_task(list_result, task_id):
     return matches[0], True
 
 
-def _existing_group(name, runner, *, root=None):
+def _check_group(name, create, runner, *, root=None):
     result = _run(["minis-sessions-cli", "groups", "--compact"], runner, root=root)
     payload = _json_result(result)
     data = payload.get("data", payload)
@@ -327,19 +327,23 @@ def _existing_group(name, runner, *, root=None):
         raise BridgeError("Minis 未能读取本机已有分组")
     matches = [group.get("name") for group in groups if isinstance(group, dict)
                and isinstance(group.get("name"), str) and group["name"].casefold() == name.casefold()]
-    if matches != [name]:
+    if create and matches:
+        raise BridgeError("Minis 已有同名分组")
+    if not create and matches != [name]:
         raise BridgeError("Minis 分组不存在、名称不精确或存在同名分组")
 
 
 def create_chat(text, message_id, options, runner=subprocess.run, *, root=None):
     """Queue exactly one native new conversation; the task ID is only for tracking."""
-    from message_delivery import creation_options
-    options = creation_options(options, {"create_options": {"workspace": "group", "model": True}})
+    from message_delivery import creation_options, workspace_selection
+    options = creation_options(options, {"create_options": {
+        "workspace": "group", "create_workspace": True, "model": True}})
     if not isinstance(message_id, str) or not _SAFE_ID.fullmatch(message_id):
         raise BridgeError("Minis 创建需要可核对的唯一消息号")
-    if "workspace" in options:
+    group, new_group = workspace_selection(options.get("workspace"))
+    if group is not None:
         try:
-            _existing_group(options["workspace"], runner, root=root)
+            _check_group(group, new_group, runner, root=root)
         except BridgeError as error:
             raise BridgeError(str(error), "not_sent") from error
     label = "a2a-" + message_id
@@ -366,6 +370,8 @@ def create_chat(text, message_id, options, runner=subprocess.run, *, root=None):
 
 
 def finish_create(task_id, message_id, options, runner=subprocess.run, *, root=None):
+    from message_delivery import workspace_selection
+
     listed = _run(["minis-scheduled", "list", "--compact"], runner, root=root)
     task, _ = _list_task(listed, task_id)
     if (not task or task.get("label") != "a2a-" + message_id or task.get("target") != "NEW_SESSION"
@@ -383,12 +389,12 @@ def finish_create(task_id, message_id, options, runner=subprocess.run, *, root=N
                "created_conversation_id": session_id}
     if "model" in options and session.get("model_name") != options["model"]:
         receipt.update(state="uncertain", stage="relay")
-    group = options.get("workspace")
+    group, new_group = workspace_selection(options.get("workspace"))
     if group is not None and session.get("group") != group:
         try:
-            _existing_group(group, runner, root=root)
             if session.get("group") not in (None, ""):
                 raise BridgeError("Minis 新聊天已有分组")
+            _check_group(group, new_group, runner, root=root)
             result = _run(["minis-sessions-cli", "update", "--id", session_id, "--group", group, "--compact"],
                           runner, root=root)
             if (getattr(result, "returncode", 1)

@@ -112,8 +112,10 @@ class NativeAdapter:
         busy = {"codex": "wait_or_steer", "workbuddy": "wait_or_native_queue",
                 "minis": "native_follow_up_queue_or_reject"}
         minis_receiver = self.software == "minis" and self.local.get("platform") == "minis"
-        creation = {"codex": {"workspace": "project", "model": True},
-                    "minis": {"workspace": "group", "model": True}, "workbuddy": {"model": True}}
+        creation = {"codex": {"workspace": "project", "create_workspace": True,
+                              "model": True, "permission": ["read-only"]},
+                    "minis": {"workspace": "group", "create_workspace": True, "model": True},
+                    "workbuddy": {"workspace": "group", "create_workspace": True, "model": True}}
         return {"software": self.software, "available": None,
                 "target_original_chat": True, "idle_wake": True,
                 "busy_policy": busy[self.software], "status_supported": True,
@@ -648,6 +650,82 @@ class NativeAdapter:
             raise BridgeError("Codex 未能读取可用模型，未新建") from error
         raise BridgeError("Codex 未确认该模型可用，未新建")
 
+    @staticmethod
+    async def _codex_projects(server):
+        params = {"limit": 100}
+        entries, cursors = [], set()
+        try:
+            while True:
+                result = await server.request("project/list", params)
+                projects = result["data"]
+                if not isinstance(projects, list) or any(not isinstance(row, dict) for row in projects):
+                    raise ValueError("Codex did not return a project list")
+                entries.extend(projects)
+                cursor = result.get("nextCursor")
+                if cursor is None:
+                    break
+                if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                    raise ValueError("Codex did not return a new project cursor")
+                cursors.add(cursor)
+                params["cursor"] = cursor
+        except (OSError, RuntimeError, TimeoutError, KeyError, TypeError, ValueError) as error:
+            raise BridgeError("Codex 未能核对原生项目目录，未新建") from error
+        return entries
+
+    @staticmethod
+    def _codex_project_directories(project):
+        roots = project.get("roots")
+        if not isinstance(roots, list):
+            return []
+        return [Path(root["path"]).resolve() for root in roots if isinstance(root, dict)
+                and isinstance(root.get("path"), str) and Path(root["path"]).is_absolute()]
+
+    async def _codex_native_project(self, server, cwd):
+        directory = Path(cwd).resolve(strict=True)
+        matches = {project.get("id") for project in await self._codex_projects(server)
+                   if isinstance(project.get("id"), str) and project["id"]
+                   and directory in self._codex_project_directories(project)}
+        if len(matches) != 1:
+            raise BridgeError("Codex 未找到与所选桌面目录对应的唯一原生项目，未新建")
+        return matches.pop()
+
+    async def _codex_native_workspace(self, server, selector):
+        projects = [project for project in await self._codex_projects(server)
+                    if selector in (project.get("name"), project.get("id"))]
+        if len(projects) == 1 and isinstance(projects[0].get("id"), str) and projects[0]["id"]:
+            roots = self._codex_project_directories(projects[0])
+            if len(roots) == 1 and roots[0].is_dir():
+                return projects[0]["id"], str(roots[0])
+        raise BridgeError("Codex 未确认唯一有效的新聊天工作区，未新建")
+
+    async def _create_codex_workspace(self, server, name, message_id):
+        is_reserved = getattr(os.path, "isreserved", lambda value: False)
+        if any(char in name for char in '<>:"/\\|?*') or name.endswith(".") or is_reserved(name):
+            raise BridgeError("Codex 工作区名称须可用作本机文件夹名")
+        if any(isinstance(row.get("name"), str) and row["name"].casefold() == name.casefold()
+               for row in await self._codex_projects(server)):
+            raise BridgeError("Codex 已有同名工作区，未新建")
+        try:
+            parent = (self.root / "runtime" / "codex-workspaces").resolve()
+            if not parent.is_relative_to(self.root.resolve()):
+                raise ValueError("The workspace directory is outside the package")
+            parent.mkdir(parents=True, exist_ok=True)
+            directory = parent / name
+            directory.mkdir()
+        except (OSError, ValueError) as error:
+            raise BridgeError("Codex 无法建立工作区目录，未新建") from error
+        try:
+            result = await server.request("project/create", {"name": name, "roots": [{"path": str(directory)}],
+                                                               "idempotencyKey": message_id})
+            project = result.get("project", {})
+            project_id = project.get("id")
+            if (not isinstance(project_id, str) or not project_id or project.get("name") != name
+                    or self._codex_project_directories(project) != [directory]):
+                raise RuntimeError("Codex did not confirm the new workspace")
+        except (OSError, RuntimeError, TimeoutError, TypeError, ValueError, AttributeError) as error:
+            raise BridgeError("Codex 工作区创建结果待确认，首信未发出", "uncertain") from error
+        return project_id, str(directory)
+
     async def _create_codex_in_project(self, executable, reservation, params, context, project_id, payload):
         from codex_ipc import CodexAppServer, open_app_tools
 
@@ -685,7 +763,7 @@ class NativeAdapter:
 
     async def _deliver_codex(self, peer, text, message_id, wait_idle, permit, creating):
         from delivery_ticket import consume_local
-        from message_delivery import creation_options, encode_payload
+        from message_delivery import creation_options, encode_payload, workspace_selection
         from send import _canonical_uuid, _codex_app_tools
 
         chat_id = peer["conversation_id"]
@@ -762,10 +840,16 @@ class NativeAdapter:
             project_id, desktop = None, None
             if creating:
                 options = creation_options(claimed.get("create_options"), self.capabilities())
+                if options.get("permission") == "read-only":
+                    create_params.update(sandbox="read-only", approvalPolicy="never")
                 if "model" in options:
                     await self._check_codex_model(server, options["model"])
                     create_params["model"] = options["model"]
-                if "workspace" in options:
+                workspace, new_workspace = workspace_selection(options.get("workspace"))
+                if new_workspace:
+                    create_params["projectId"], create_params["cwd"] = await self._create_codex_workspace(
+                        server, workspace, message_id)
+                elif workspace is not None:
                     from codex_ipc import open_app_tools
 
                     # Only the current desktop connection can identify and place
@@ -777,13 +861,17 @@ class NativeAdapter:
                         with open_app_tools(desktop) as tools:
                             if tools is None:
                                 raise RuntimeError("Codex 桌面项目入口未连接")
-                            return tools.local_project(options["workspace"])
+                            return tools.local_project(workspace)
                     try:
                         project_id, create_params["cwd"] = await asyncio.to_thread(get_project)
-                    except (OSError, RuntimeError, ValueError, KeyError) as error:
-                        raise BridgeError("Codex 未确认选定的本机项目，未新建") from error
-                    return await self._create_codex_in_project(executable, chat_id, create_params, desktop,
-                                                               project_id, payload)
+                    except (OSError, RuntimeError, ValueError, KeyError):
+                        create_params["projectId"], create_params["cwd"] = await self._codex_native_workspace(
+                            server, workspace)
+                    else:
+                        if "sandbox" not in create_params:
+                            return await self._create_codex_in_project(executable, chat_id, create_params, desktop,
+                                                                       project_id, payload)
+                        create_params["projectId"] = await self._codex_native_project(server, create_params["cwd"])
             created = {}
             try:
                 if creating:
@@ -793,6 +881,17 @@ class NativeAdapter:
                     created["created_conversation_id"] = assigned
                     if "model" in create_params and result.get("model") != create_params["model"]:
                         raise RuntimeError("Codex did not confirm the requested model")
+                    if "sandbox" in create_params and (
+                        result.get("sandbox", {}).get("type") != "readOnly"
+                        or result.get("approvalPolicy") != "never"
+                    ):
+                        raise RuntimeError("Codex did not confirm the requested read-only policy")
+                    if "projectId" in create_params:
+                        cwd = result.get("cwd")
+                        if (result["thread"].get("projectId") != create_params["projectId"]
+                                or not isinstance(cwd, str) or not Path(cwd).is_absolute()
+                                or Path(cwd).resolve() != Path(create_params["cwd"])):
+                            raise RuntimeError("Codex did not confirm the requested native project")
                 result = await server.request("turn/start", {
                     "threadId": chat_id, "input": [],
                     "toolOutput": {"namespace": "ai_collaboration", "name": "incoming_message", "output": payload},

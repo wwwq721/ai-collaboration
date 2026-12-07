@@ -49,6 +49,16 @@ def validate_delivery(delivery, wait_idle):
         raise BridgeError("insert 与正数等待秒数不能同时指定")
 
 
+def workspace_selection(value):
+    """An explicit new: name creates a workspace, other values select one."""
+    if value is None or not value.startswith("new:"):
+        return value, False
+    name = value.removeprefix("new:")
+    if not name or name.strip() != name or name.startswith("-"):
+        raise BridgeError("请用 new:工作区名称，名称须完整")
+    return name, True
+
+
 def creation_options(value=None, capabilities=None):
     """Validate new-chat options, optionally against the receiving adapter."""
     if value is None:
@@ -57,12 +67,15 @@ def creation_options(value=None, capabilities=None):
             or any(not isinstance(item, str) or not 0 < len(item) <= 200
                    or not item.isprintable() or item.strip() != item for item in value.values())):
         raise BridgeError("新聊天的位置、权限或模型格式无效")
+    _, new_workspace = workspace_selection(value.get("workspace"))
     if capabilities is not None:
         supported = capabilities.get("create_options", {})
         if not isinstance(supported, dict):
             raise BridgeError("目标软件返回的新建能力无效")
         if "workspace" in value and not supported.get("workspace"):
             raise BridgeError("目标软件当前不提供选择新聊天位置")
+        if new_workspace and supported.get("create_workspace") is not True:
+            raise BridgeError("目标软件当前不提供新建工作区")
         if "model" in value and supported.get("model") is not True:
             raise BridgeError("目标软件当前不提供选择新聊天模型")
         permissions = supported.get("permission", [])

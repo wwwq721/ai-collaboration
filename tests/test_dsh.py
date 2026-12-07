@@ -46,10 +46,10 @@ class FakeTransport:
     def health(self):
         return {"protocol": 1, "features": {"create": self.create_feature}}
 
-    def create(self, message_id, text, source, cwd=None, agent_preset=None):
+    def create(self, message_id, text, source, cwd=None, agent_preset=None, **options):
         if self.fail is not None:
             raise self.fail
-        self.created.append({"message_id": message_id, "text": text, "source": source, "cwd": cwd})
+        self.created.append({"message_id": message_id, "text": text, "source": source, "cwd": cwd, **options})
         return {"sessionId": self.created_id, "state": "accepted", "nativeId": message_id}
 
     def send(self, message_id, session_id, text, source, mode="queue"):
@@ -124,6 +124,33 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(transport.created[0]["cwd"], str(self.root.resolve()))
         self.assertEqual(result["receipt"]["state"], "accepted")
         self.assertEqual(result["receipt"]["created_conversation_id"], assigned)
+
+    def test_native_workspace_and_read_only_use_the_same_creation(self):
+        transport = self.use(FakeTransport())
+        transport.health = lambda: {"features": {"create": True, "workspace": True,
+                                                "create_workspace": True, "read_only": True,
+                                                "session_model": True}}
+        options = {"workspace": "new:研讨", "permission": "read-only", "model": "provider/model-a"}
+        with mock.patch("delivery_ticket.consume_local", return_value={
+            "action": "task", "task_id": "creating", "create_options": options,
+        }), mock.patch("dsh._acp_create", new=mock.AsyncMock()) as acp:
+            result = asyncio.run(self.adapter.create_chat("new-address", "首信", "creating", permit={
+                "operation": "create_chat", "ticket": "fixture",
+            }))
+        acp.assert_not_awaited()
+        self.assertEqual(len(transport.created), 1)
+        self.assertEqual({name: transport.created[0][name] for name in options}, options)
+        self.assertIsNone(transport.created[0]["cwd"])
+        self.assertEqual(result["receipt"]["state"], "accepted")
+
+    def test_insert_requires_a_busy_delivery_permit(self):
+        transport = self.use(FakeTransport(running=True))
+        with mock.patch("delivery_ticket.consume_local", side_effect=[
+            {"action": "task", "allow_busy": True}, {"action": "task", "allow_busy": False},
+        ]):
+            for message_id in ("insert", "queue"):
+                asyncio.run(self.adapter.deliver("session-a", "正文", message_id, wait_idle=0, permit={"ticket": "test"}))
+        self.assertEqual([item["mode"] for item in transport.sent], ["steer", "queue"])
 
     def test_workspace_that_the_desktop_did_not_open_stays_uncertain(self):
         from uuid import uuid4

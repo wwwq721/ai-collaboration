@@ -22,6 +22,12 @@ function promptReady(state) {
   return ["idle", "error", "failed", "terminated"].includes(state);
 }
 
+function workspacePath(value) {
+  if (typeof value !== "string" || !path.isAbsolute(value)) return null;
+  const location = path.resolve(value);
+  return process.platform === "win32" ? location.toLowerCase() : location;
+}
+
 function nativeWireText(text) {
   try {
     const payload = JSON.parse(text);
@@ -185,6 +191,7 @@ async function main() {
     const until = Date.now() + input.waitIdle * 1000;
     let snapshot;
     let createMarker;
+    let workspace;
     const checkCreated = value => {
       if (value?.info?.id !== input.conversationId || value.info.transport !== "local" ||
           value.info.tags?.[CREATE_TAG] !== createMarker) {
@@ -196,7 +203,38 @@ async function main() {
       // Only the opaque ticket's persisted backend binding supplies this marker.
       // Peer tags and unapproved permit/input extras never supply authority.
       createMarker = permission.create_marker;
-      const model = permission.create_options?.model;
+      const {workspace: requestedWorkspace, model} = permission.create_options ?? {};
+      let newWorkspaceName;
+      let existingSpaces;
+      if (requestedWorkspace !== undefined) {
+        if (typeof requestedWorkspace !== "string" || !requestedWorkspace) {
+          throw new Error("后台未确认分区名称");
+        }
+        const spaces = await request("wb:spaces:list", [{}]);
+        if (!Array.isArray(spaces?.items) || spaces.partial === true || spaces.hasMore === true || spaces.nextCursor) {
+          throw new Error("WorkBuddy 未能读取本机完整分区目录，未新建");
+        }
+        existingSpaces = spaces.items.filter(space => space?.transport === "local" &&
+          typeof space.id === "string" && space.id && space.id !== "-1");
+        if (requestedWorkspace.startsWith("new:")) {
+          newWorkspaceName = requestedWorkspace.slice(4);
+          if (!newWorkspaceName || newWorkspaceName !== newWorkspaceName.trim() ||
+              newWorkspaceName.startsWith("-")) {
+            throw new Error("WorkBuddy 新建分区需要完整名称");
+          }
+          if (existingSpaces.some(space => typeof space.name === "string" &&
+              space.name.toLowerCase() === newWorkspaceName.toLowerCase())) {
+            throw new Error("WorkBuddy 已有同名分区，未新建");
+          }
+        } else {
+          const matches = existingSpaces.filter(space =>
+            space.id === requestedWorkspace || space.name === requestedWorkspace);
+          if (matches.length !== 1 || workspacePath(matches[0].createFolderPath) === null) {
+            throw new Error("WorkBuddy 未确认唯一可用的本机分区，未新建");
+          }
+          workspace = matches[0];
+        }
+      }
       if (model !== undefined) {
         if (typeof model !== "string" || !model.trim()) throw new Error("后台未确认模型编号");
         const catalog = await request("wb:models:list", [{ scope: "conversation" }]);
@@ -206,20 +244,32 @@ async function main() {
         }
       }
       creationSubmitted = true;
+      if (newWorkspaceName !== undefined) {
+        workspace = await request("wb:spaces:create", [{name: newWorkspaceName}]);
+        if (workspace?.transport !== "local" || workspace.name !== newWorkspaceName ||
+            typeof workspace.id !== "string" || !workspace.id || workspace.id === "-1" ||
+            existingSpaces.some(space => space.id === workspace.id) ||
+            workspacePath(workspace.createFolderPath) === null) {
+          throw new Error("WorkBuddy 未确认新建分区，首信未提交");
+        }
+      }
       snapshot = await request("wb:conversations:create", [{
         conversationId: input.conversationId, transport: "local", origin: "desktop", kind: "task",
         tags: {[CREATE_TAG]: createMarker},
+        ...(workspace ? {spaceId: workspace.id} : {}),
       }]);
       // An empty/ambiguous create reply does not become a first-send attempt.
       // Recovery, if implemented later, must be a separate metadata-only step.
       checkCreated(snapshot);
       if (model !== undefined) {
         await request("wb:conversations:configSetModel", [input.conversationId, model]);
+      }
+      if (model !== undefined || workspace) {
         snapshot = await request("wb:conversations:get", [input.conversationId]);
         checkCreated(snapshot);
         // The local setter acknowledges persistence. A new chat's get result can omit the model.
         const configuredModel = snapshot.info.desiredConfig?.model;
-        if (configuredModel !== undefined && configuredModel !== model) {
+        if (model !== undefined && configuredModel !== undefined && configuredModel !== model) {
           throw new Error("WorkBuddy 未确认新聊天的指定模型");
         }
       }
@@ -235,6 +285,10 @@ async function main() {
         throw new Error("返回的聊天编号不匹配，未发信");
       }
       if (creating) checkCreated(snapshot);
+      if (workspace && (snapshot.info.space?.spaceId !== workspace.id ||
+          workspacePath(snapshot.info.space?.cwd) !== workspacePath(workspace.createFolderPath))) {
+        throw new Error("WorkBuddy 未确认新聊天位于指定分区");
+      }
       if (input.managed && input.mode !== "status" && !promptReady(snapshot.info.state) && !input.waitIdle) {
         throw new Error("WorkBuddy 原聊天忙，未提交；不支持忙时插入");
       }

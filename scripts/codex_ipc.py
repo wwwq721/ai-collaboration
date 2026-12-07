@@ -158,7 +158,8 @@ class CodexAppServer:
             try:
                 await self.request("initialize", {
                     "clientInfo": {"name": "ai-collaboration", "version": "2"},
-                    "capabilities": None,
+                    # The native project catalog requires this protocol opt-in.
+                    "capabilities": {"experimentalApi": True},
                 })
                 await self._write({"method": "initialized", "params": {}})
             except BaseException:

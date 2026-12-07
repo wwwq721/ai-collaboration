@@ -1,12 +1,13 @@
 """Explicit native creation is operation-bound and attempted once; fake hosts."""
 import asyncio
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import platform
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 import httpx
@@ -26,7 +27,6 @@ from message_delivery import request_hash
 from result_watcher import PendingResults
 from device_queue import DeviceQueue
 from device_receiver import Receiver
-from unittest.mock import Mock
 from test_device_receiver import FakeOpener
 from workbuddy import BridgeError
 
@@ -392,6 +392,122 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
         with patch("host_adapters.get_adapter", return_value=adapter):
             self.assertEqual(receiver.process(delivery)["state"], "not_sent")
         callback.assert_not_called()
+
+
+class CodexReadOnlyCreation(unittest.IsolatedAsyncioTestCase):
+    async def test_new_codex_workspace_uses_native_creation_and_checks_the_assigned_root(self):
+        from host_adapters import NativeAdapter
+
+        reserved, assigned, message_id, turn_id = [str(uuid.uuid4()) for _ in range(4)]
+        peer = fixtures.ref(conversation=reserved)
+        body = json.dumps({"message": "first message", "source": "codex",
+                           "source_conversation": to_address(fixtures.ref(conversation="source"))})
+        permit = {"task_id": message_id, "action": "task", "allow_busy": False}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            cwd = str(root / "runtime" / "codex-workspaces" / "Fictional workspace")
+            project = {"id": "native-new-project", "name": "Fictional workspace", "roots": [{"path": cwd}]}
+            created = {"thread": {"id": assigned, "ephemeral": False, "projectId": project["id"]},
+                       "cwd": cwd, "sandbox": {"type": "readOnly"}, "approvalPolicy": "never"}
+            server = Mock(ready=AsyncMock(), request=AsyncMock(side_effect=[
+                {"data": [], "nextCursor": None}, {"project": project}, created, {"turn": {"id": turn_id}}, {},
+            ]))
+            adapter = NativeAdapter({"device_id": "pc", "codex_cli": "codex"}, "codex",
+                                    root=root, codex_server=server)
+            with patch("delivery_ticket.consume_local", return_value={
+                **permit, "create_options": {"workspace": "new:Fictional workspace", "permission": "read-only"},
+            }):
+                receipt = (await adapter._deliver_codex(peer, body, message_id, 0, permit, True))["receipt"]
+            self.assertEqual(receipt["state"], "accepted")
+            self.assertEqual(receipt["created_conversation_id"], assigned)
+            self.assertTrue(Path(cwd).is_dir())
+            calls = [call.args for call in server.request.await_args_list]
+            self.assertEqual([call[0] for call in calls],
+                             ["project/list", "project/create", "thread/start", "turn/start", "thread/unsubscribe"])
+            self.assertEqual(calls[1][1], {"name": project["name"], "roots": project["roots"],
+                                           "idempotencyKey": message_id})
+            self.assertEqual(calls[2][1]["projectId"], project["id"])
+            self.assertEqual(calls[2][1]["sandbox"], "read-only")
+
+    async def test_first_prompt_requires_host_to_confirm_both_read_only_settings(self):
+        from host_adapters import NativeAdapter
+
+        reserved, assigned, message_id, turn_id = [str(uuid.uuid4()) for _ in range(4)]
+        peer = fixtures.ref(conversation=reserved)
+        body = json.dumps({"message": "first message", "source": "codex",
+                           "source_conversation": to_address(fixtures.ref(conversation="source"))})
+        permit = {"task_id": message_id, "action": "task", "allow_busy": False}
+        for sandbox, approval, starts in (("readOnly", "never", True),
+                                          ("workspaceWrite", "never", False),
+                                          ("readOnly", "on-request", False)):
+            with self.subTest(sandbox=sandbox, approval=approval):
+                initial_result = {"thread": {"id": assigned, "ephemeral": False},
+                                  "sandbox": {"type": sandbox}, "approvalPolicy": approval}
+                responses = [initial_result, {"turn": {"id": turn_id}}, {}] if starts else [initial_result, {}]
+                server = Mock(ready=AsyncMock(), request=AsyncMock(side_effect=responses))
+                adapter = NativeAdapter({"device_id": "pc", "codex_cli": "codex"}, "codex", codex_server=server)
+                with patch("delivery_ticket.consume_local", return_value={
+                    **permit, "create_options": {"permission": "read-only"},
+                }):
+                    result = await adapter._deliver_codex(peer, body, message_id, 0, permit, True)
+                self.assertEqual(result["receipt"]["state"], "accepted" if starts else "uncertain")
+                self.assertEqual(result["receipt"]["created_conversation_id"], assigned)
+                calls = [call.args[0] for call in server.request.await_args_list]
+                self.assertEqual(calls, ["thread/start", "turn/start", "thread/unsubscribe"] if starts
+                                 else ["thread/start", "thread/unsubscribe"])
+                self.assertEqual(server.request.await_args_list[0].args[1],
+                                 {"ephemeral": False, "sandbox": "read-only", "approvalPolicy": "never"})
+
+    async def test_read_only_project_creation_uses_native_id_and_checks_host_membership(self):
+        from host_adapters import NativeAdapter
+
+        reserved, assigned, message_id, turn_id = [str(uuid.uuid4()) for _ in range(4)]
+        peer = fixtures.ref(conversation=reserved)
+        body = json.dumps({"message": "first message", "source": "codex",
+                           "source_conversation": to_address(fixtures.ref(conversation="source"))})
+        permit = {"task_id": message_id, "action": "task", "allow_busy": False}
+        with tempfile.TemporaryDirectory() as temporary:
+            cwd = str(Path(temporary).resolve())
+            desktop = Mock(local_project=Mock(return_value=("desktop-project", cwd)))
+            project = {"id": "native-project", "roots": [{"path": cwd}]}
+            for issue in ("none", "wrong_project", "missing_cwd", "ambiguous_directory"):
+                with self.subTest(issue=issue):
+                    catalog = {"data": [project], "nextCursor": None}
+                    if issue == "ambiguous_directory":
+                        catalog["data"].append({**project, "id": "another-native-project"})
+                    returned_id = "other-project" if issue == "wrong_project" else project["id"]
+                    initial = {"thread": {"id": assigned, "ephemeral": False, "projectId": returned_id},
+                               "approvalPolicy": "never", "sandbox": {"type": "readOnly"}}
+                    if issue != "missing_cwd":
+                        initial["cwd"] = cwd
+                    responses = [catalog, initial, {"turn": {"id": turn_id}}, {}] if issue == "none" else [
+                        catalog, initial, {},
+                    ]
+                    server = Mock(desktop_context=object(), ready=AsyncMock(),
+                                  request=AsyncMock(side_effect=responses))
+                    adapter = NativeAdapter({"device_id": "pc", "codex_cli": "codex"}, "codex", codex_server=server)
+                    with patch("codex_ipc.open_app_tools", return_value=nullcontext(desktop)), \
+                         patch("delivery_ticket.consume_local", return_value={
+                             **permit, "create_options": {"permission": "read-only", "workspace": "test project"},
+                         }):
+                        if issue == "ambiguous_directory":
+                            with self.assertRaisesRegex(BridgeError, "唯一原生项目"):
+                                await adapter._deliver_codex(peer, body, message_id, 0, permit, True)
+                        else:
+                            result = await adapter._deliver_codex(peer, body, message_id, 0, permit, True)
+                            self.assertEqual(result["receipt"]["state"], "accepted" if issue == "none" else "uncertain")
+                            self.assertEqual(result["receipt"]["created_conversation_id"], assigned)
+                    calls = [call.args[0] for call in server.request.await_args_list]
+                    if issue == "ambiguous_directory":
+                        self.assertEqual(calls, ["project/list"])
+                        continue
+                    expected = ["project/list", "thread/start"]
+                    if issue == "none":
+                        expected.append("turn/start")
+                    self.assertEqual(calls, [*expected, "thread/unsubscribe"])
+                    self.assertEqual(server.request.await_args_list[1].args[1],
+                                     {"ephemeral": False, "cwd": cwd, "projectId": "native-project",
+                                      "sandbox": "read-only", "approvalPolicy": "never"})
 
 
 class LegacyCredentialCompatibility(unittest.IsolatedAsyncioTestCase):

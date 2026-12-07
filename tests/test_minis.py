@@ -13,6 +13,23 @@ from workbuddy import BridgeError
 
 
 class MinisCreateTests(unittest.TestCase):
+    def test_explicit_new_minis_group_uses_the_existing_group_update_command_once(self):
+        options = {"workspace": "new:验收分组"}
+        empty = {"groups": []}
+        task = {"id": "task-new", "label": "a2a-msg-new", "target": "NEW_SESSION", "trigger": "once"}
+        created = {"created": task, "deliveryTarget": {"target": "new", "defaulted": False}}
+        schedule = Runner(completed(empty), completed(created))
+        self.assertEqual(minis.create_chat("new body", "msg-new", options, schedule)["receipt"]["state"], "queued")
+        fired = {**task, "enabled": False, "firedCount": 1, "lastFiredAt": 1, "lastResultSessionId": "actual-chat"}
+        resolve = Runner(completed({"tasks": [fired]}), completed(status("actual-chat", group="")),
+                         completed(empty), completed({"ok": True}), completed(status("actual-chat", group="验收分组")))
+        self.assertEqual(minis.finish_create("task-new", "msg-new", options, resolve)["state"], "accepted")
+        self.assertEqual(resolve.calls[3][0][:6],
+                         ["minis-sessions-cli", "update", "--id", "actual-chat", "--group", "验收分组"])
+        again = Runner(completed({"tasks": [fired]}), completed(status("actual-chat", group="验收分组")))
+        self.assertEqual(minis.finish_create("task-new", "msg-new", options, again)["state"], "accepted")
+        self.assertEqual(len(again.calls), 2)
+
     def test_native_new_returns_only_schedule_then_reads_the_original_chat_and_places_it(self):
         group = {"groups": [{"name": "测试组", "session_count": 1}]}
         task = {"id": "task-new", "label": "a2a-msg-new", "target": "NEW_SESSION", "trigger": "once"}

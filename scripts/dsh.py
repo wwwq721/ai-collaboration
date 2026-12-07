@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 import dsh_transport
-from message_delivery import creation_options, encode_payload
+from message_delivery import creation_options, encode_payload, workspace_selection
 from workbuddy import BridgeError
 
 
@@ -174,32 +174,49 @@ class DSHAdapter:
                     return str(path.resolve())
         return None
 
-    def capabilities(self):
-        # Mechanism declaration only: no live host handshake is implied.
+    def capabilities(self, *, health=None):
         installed = self.is_installed()
+        if installed and health is None:
+            try:
+                health = dsh_transport.DshTransport(root=self.root, timeout=2).health()
+            except BridgeError:
+                pass
+        features = (health or {}).get("features", {})
+        if not isinstance(features, dict):
+            features = {}
+        executable = self._cli()
+        can_create = features.get("create", installed) is True or (installed and executable is not None)
         return {
             "software": "dsh", "available": None, "target_original_chat": True,
-            "idle_wake": True, "busy_policy": "wait_or_native_queue",
+            "idle_wake": True, "busy_policy": "wait_or_steer" if features.get("steer") is True else "wait_or_native_queue",
             "status_supported": True, "native_idempotency": True,
             "software_version": None, "verified_at": None, "scope": "adapter_mechanism",
             "busy_state_supported": True, "atomic_idle_submit_supported": False,
-            "safe_native_queue": True, "busy_insert_supported": False,
+            "safe_native_queue": True, "busy_insert_supported": features.get("steer") is True,
             "current_chat_supported": True, "verify_target_supported": True,
             "find_chats_supported": True, "directory_fields": ["title", "id", "group"],
-            "directory_complete": True, "create_chat_supported": installed,
-            "create_chat_reason": None if installed else "需要已启用的本机 DSH 协作桥",
-            "create_options": self._create_options(),
+            "directory_complete": True, "create_chat_supported": can_create,
+            "create_chat_reason": None if can_create else "需要已启用建聊功能的本机 DSH 协作桥",
+            "create_options": self._create_options(features, installed=installed, executable=executable),
             "wait_delivery": True,
         }
 
-    def _create_options(self):
-        """Declare what a sender may pick; directory names stay local choices."""
+    def _create_options(self, features, *, installed, executable):
+        """Keep local directory aliases and advertise what the Host can enforce."""
         names = self.local.get("dsh_workspaces")
         options = {}
-        if self._cli():
-            options = {"workspace": "directory", "model": True}
-        elif self.is_installed():
-            options = {"workspace": "directory"}
+        if installed or features.get("create") is True:
+            options["workspace"] = "directory"
+        if executable:
+            options.update(workspace="directory", model=True)
+        if features.get("create") is True:
+            if features.get("workspace") is True:
+                options["workspace"] = "project"
+                options["create_workspace"] = features.get("create_workspace") is True
+            if features.get("session_model") is True:
+                options["model"] = True
+            if features.get("read_only") is True:
+                options["permission"] = ["read-only"]
         if isinstance(names, dict) and options:
             options = {**options, "workspaces": sorted(name for name in names if isinstance(name, str))}
         return options
@@ -265,18 +282,21 @@ class DSHAdapter:
             raise BridgeError("等待空闲秒数无效")
         if wait_idle and not await asyncio.to_thread(self.wait_for_idle, chat_id, wait_idle):
             raise BridgeError("等待 DSH 当前轮结束超时，未发送")
+        mode = "queue"
         if permit is not None:
             from delivery_ticket import consume_local
             claimed = await asyncio.to_thread(
                 consume_local, self.local, permit, self._peer(chat_id), message_id, text)
             if claimed.get("action") != "task":
                 raise BridgeError("后台未许可该 DSH 原聊天的投递")
-        return {"receipt": await self._send_body(chat_id, body, message_id, source)}
+            if not wait_idle and claimed.get("allow_busy") is True:
+                mode = "steer"
+        return {"receipt": await self._send_body(chat_id, body, message_id, source, mode=mode)}
 
-    async def _send_body(self, chat_id, body, message_id, source):
+    async def _send_body(self, chat_id, body, message_id, source, *, mode="queue"):
         transport = self._bridge()
         result = await asyncio.to_thread(
-            transport.send, message_id, chat_id, body, source or "A2A", "queue")
+            transport.send, message_id, chat_id, body, source or "A2A", mode)
         self._remember_path()
         state = result.get("state")
         if state == "queued":
@@ -316,23 +336,37 @@ class DSHAdapter:
             consume_local, self.local, permit, self._peer(chat_id), message_id, text, "create_chat")
         if claimed.get("action") != "task" or claimed.get("task_id") != message_id:
             raise BridgeError("后台未许可该 DSH 新建请求")
-        options = creation_options(claimed.get("create_options"), self.capabilities())
-        features = health.get("features")
-        supports_create = isinstance(features, dict) and features.get("create") is True
-        workspaces = self.local.get("dsh_workspaces")
-        configured_default = isinstance(workspaces, dict) and "default" in workspaces
+        options = creation_options(claimed.get("create_options"), self.capabilities(health=health))
+        features = health.get("features", {})
+        if not isinstance(features, dict):
+            raise BridgeError("DSH 桥能力响应格式不正确，未建聊天")
+        supports_create = features.get("create") is True
+        aliases = self.local.get("dsh_workspaces")
+        aliases = aliases if isinstance(aliases, dict) else {}
+        workspace = options.get("workspace")
+        _, new_workspace = workspace_selection(workspace)
+        native_workspace = (workspace is not None and features.get("workspace") is True
+                            and (new_workspace or workspace not in aliases))
         model = options.get("model")
+        permission = options.get("permission")
         executable = self._cli()
         # The Host service can create the session itself, so a chosen directory
         # needs no ACP command line; an available command line still wins when
         # the caller asked for a directory or a model, because it verifies more.
-        if (supports_create and model is None
-                and (executable is None or not (options or configured_default))):
+        configured_default = "default" in aliases
+        use_native_options = native_workspace or permission is not None or (executable is None and model is not None)
+        if use_native_options and model is not None and features.get("session_model") is not True:
+            raise BridgeError("当前 DSH 宿主无法同时核验这组工作区、权限与模型选项，未建聊天")
+        if supports_create and (use_native_options or (model is None
+                                and (executable is None or not (options or configured_default)))):
             directory = None
-            if options.get("workspace") or configured_default:
-                directory = self._new_directory(options.get("workspace"))
+            if not native_workspace and (workspace or configured_default):
+                directory = self._new_directory(workspace)
+            native_options = {key: value for key, value in (
+                ("workspace", workspace if native_workspace else None), ("permission", permission), ("model", model),
+            ) if value is not None}
             result = await asyncio.to_thread(
-                bridge.create, message_id, body, source or "A2A", cwd=directory)
+                bridge.create, message_id, body, source or "A2A", cwd=directory, **native_options)
             state = result["state"]
             if state == "created":
                 receipt = {"state": "uncertain", "stage": "relay"}

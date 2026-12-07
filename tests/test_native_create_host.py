@@ -136,6 +136,8 @@ class NativeCreateTests(unittest.TestCase):
         script = """
 function init_lib() {}
 const fs = require('node:fs');
+const spaceFolder = require('node:path').resolve('fictional-workspace');
+const workspace = {id:'fictional-space',name:'Fictional workspace',transport:'local',createFolderPath:spaceFolder};
 const lifecycle = entry => fs.appendFileSync(LIFECYCLE,JSON.stringify(entry)+'\\n');
 const log = console.log.bind(console);
 console.log = line => { lifecycle({type:JSON.parse(line).event}); log(line); };
@@ -143,6 +145,13 @@ process.on('exit',code=>lifecycle({type:'exit',code}));
 let created, admission, wireText, chosenModel;
 const sdk = {request:async(channel,cmd)=>{
   fs.appendFileSync(RECORD,JSON.stringify(cmd)+'\\n');
+  if(cmd.type==='wb:spaces:list') {
+    const items=OUTCOME==='workspace_ambiguous'?[workspace,{...workspace,id:'other-space'}]:[workspace];
+    return {payload:{success:true,result:{items}}};
+  }
+  if(cmd.type==='wb:spaces:create') {
+    return {payload:{success:true,result:{...workspace,id:'new-fictional-space',name:cmd.args[0].name}}};
+  }
   if(cmd.type==='wb:models:list') {
     return {payload:{success:true,result:{items:[{id:'fictional-model',available:true}]}}};
   }
@@ -162,9 +171,12 @@ const sdk = {request:async(channel,cmd)=>{
     return {payload:{success:true}};
   }
   if(cmd.type==='wb:conversations:get') {
-    const info=chosenModel ? {id:created.conversationId,state:'idle',transport:'local',tags:created.tags} : undefined;
-    if(info && OUTCOME!=='model_not_exposed') {
+    const info=created ? {id:created.conversationId,state:'idle',transport:'local',tags:created.tags} : undefined;
+    if(info && chosenModel && OUTCOME!=='model_not_exposed') {
       info.desiredConfig={model:OUTCOME==='model_changed'?'unrequested-default':chosenModel};
+    }
+    if(info && created.spaceId) {
+      info.space={spaceId:OUTCOME==='workspace_mismatch'?'other-space':created.spaceId,cwd:spaceFolder};
     }
     return {payload:{success:true,result:info ? {info} : undefined}};
   }
@@ -251,6 +263,44 @@ const lib_exports = {handshake:async()=>({sdk})};
                 ])
                 self.assertEqual(sum(entry["type"] == "wb:conversations:sendPrompt" for entry in events), 1)
                 self.assertEqual(events[3]["args"], [TARGET_ID, "fictional-model"])
+
+    def test_creates_in_authorized_local_workspace_before_first_prompt(self):
+        self.permission["create_options"] = {"workspace": "Fictional workspace", "model": "fictional-model"}
+        self.input["create_options"] = {"workspace": "unapproved-override"}
+        event, events = self.run_native(outcome="direct")
+        self.assertEqual(event["result"]["receipt"]["state"], "accepted")
+        self.assertEqual([entry["type"] for entry in events[:7]], [
+            "consume", "wb:spaces:list", "wb:models:list", "wb:conversations:create",
+            "wb:conversations:configSetModel", "wb:conversations:get", "wb:conversations:sendPrompt",
+        ])
+        self.assertEqual(events[3]["args"][0]["spaceId"], "fictional-space")
+        self.assertNotIn("cwd", events[3]["args"][0])
+
+    def test_explicit_new_workbuddy_workspace_is_created_once_before_the_first_prompt(self):
+        self.permission["create_options"] = {"workspace": "new:Fictional new workspace", "model": "fictional-model"}
+        event, events = self.run_native(outcome="direct")
+        self.assertEqual(event["result"]["receipt"]["state"], "accepted")
+        self.assertEqual([item["type"] for item in events[:8]], [
+            "consume", "wb:spaces:list", "wb:models:list", "wb:spaces:create",
+            "wb:conversations:create", "wb:conversations:configSetModel",
+            "wb:conversations:get", "wb:conversations:sendPrompt",
+        ])
+        self.assertEqual(events[3]["args"], [{"name": "Fictional new workspace"}])
+        self.assertEqual(events[4]["args"][0]["spaceId"], "new-fictional-space")
+
+    def test_unconfirmed_workspace_never_sends_the_first_prompt(self):
+        for workspace, outcome, state in (("missing", "direct", "not_sent"),
+                                          ("Fictional workspace", "workspace_ambiguous", "not_sent"),
+                                          ("fictional-space", "workspace_mismatch", "uncertain")):
+            with self.subTest(workspace=workspace, outcome=outcome):
+                if self.record.exists():
+                    self.record.unlink()
+                self.permission["create_options"] = {"workspace": workspace}
+                event, events = self.run_native(outcome=outcome)
+                self.assertEqual(event["state"], state)
+                methods = [entry["type"] for entry in events]
+                self.assertNotIn("wb:conversations:sendPrompt", methods)
+                self.assertEqual("wb:conversations:create" in methods, state == "uncertain")
 
     def test_wrong_or_unavailable_model_never_sends_the_first_prompt(self):
         for model, outcome, state in (("unknown-model", "queued", "not_sent"),

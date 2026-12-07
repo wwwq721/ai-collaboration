@@ -22,7 +22,7 @@
    - `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.json`（含 `protocol`、`base_url`、`bridge_version`、`written_at`）
 3. 协作包不保存桥配置，只读上面两个文件。DSH 换端口或重启后桥会重写状态文件，包侧下一次调用自动跟到新地址，不需要改 `local.json`。
 4. 同一插件同时登记 `ai-collaboration` 技能：正文取自本包的 `skill/SKILL.md`，插件按自身位置向上找到协作包根目录，把绝对路径写进技能正文。DSH 里任何会话都能在技能目录看到它并按需加载；找不到包根时（插件被复制安装到 profile 之外）技能正文会提示向用户确认目录，桥本身不受影响。
-5. 同一插件还登记 `a2a_send` 工具（参数 `to`、`text`、可选 `waitIdle`）。它用 Host 进程启动 `scripts/send.py --stdin`，因此不受会话命令行沙箱的文件和管道限制；工具与技能共用同一套地址与回执语义，包根目录找不到时不登记该工具。
+5. 同一插件还登记 `a2a_send` 工具。日常填写 `to`、`text`。需要等对话空闲时可用 `waitIdle`，新建对话时可用 `create_options` 指定工作区、模型和权限。它用 Host 进程启动协作包的 `scripts/send.py --stdin`，工具与技能共用地址和回执。
 6. 目标是本机 DSH 会话时，`a2a_send` 先走同机快路径：直接调用桥自己的 `POST /collab/dsh/v1/messages`（回环 + 令牌），不启动 Python、不经过协作包中心，也不做设备发现。回执带 `route: "loopback"`，中心的 `replies` 台账里没有这条记录；对方会话照常收到同样的【AI 来信】。快路径失败（会话不存在、不是普通会话、桥不可达）时自动退回包路径。
 
 ## 技能
@@ -31,12 +31,12 @@
 
 ## 协议
 
-`GET /collab/dsh/v1/health` 返回协议版本和能力（`features.create` 表示能否新建会话）；`GET /collab/dsh/v1/sessions` 返回会话目录；`POST /collab/dsh/v1/sessions` 新建一个会话（可带 `cwd`、`agentPreset`，带 `text` 时同一次调用投递首信并返回 `sessionId`）；`GET /collab/dsh/v1/sessions/<id>` 返回单个会话状态；`POST /collab/dsh/v1/messages` 投递一条消息。请求必须带 `X-Collab-Token`，只接受本机回环 Host。
+`GET /collab/dsh/v1/health` 返回协议版本和能力。`features` 中的 `workspace`、`create_workspace`、`read_only` 和 `session_model` 对应宿主当前提供的选项。`POST /collab/dsh/v1/sessions` 接受工作区名称或编号、`new:名称`、会话模型与 `read-only`。已有 `cwd`、`agentPreset` 适用原调用。只有核对归属和请求设置之后才提交首信。`GET /collab/dsh/v1/sessions` 返回会话目录，`GET /collab/dsh/v1/sessions/<id>` 返回单个会话状态。`POST /collab/dsh/v1/messages` 投递一条消息。请求必须带 `X-Collab-Token`，只接受本机回环 Host。
 
 ## 边界
 
 - 只投递文本；卡片、工具调用和附件不作为来信入口。
-- 普通新建由桥创建一个空白会话，接着发送首信。需要选择工作目录或模型时，协作后台调用本机 DSH ACP 命令行，再用桥发送首信。未提供位置时沿用 DSH 的默认工作目录。 [新建及模型选项](../../程序修改说明.md#新建对话的位置与权限)
+- 具备权限预设服务的宿主只接受实际为 `read-only` 且禁止提权的组合，设置后由宿主回读确认。模型选择通过该聊天的原生 Agent 写入，只影响该聊天。已登记的工作路径和 ACP 模型选择继续可用。 [新建及模型选项](../../程序修改说明.md#新建对话的位置与权限) · [DSH 权限预设](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/subsystems/permission-presets.md)
 - 来信以用户消息显示。来信开头包含来源软件和来源对话。
 - 依赖 DSH 的 `sessionController` 与 `webServer` 两个 Host 服务。DSH 升级后需要复核这两个接口。
 - 桥不保存消息内容；令牌只在桥进程和协作包读取的私密文件之间使用，不写日志、不回显。
