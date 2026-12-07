@@ -327,8 +327,11 @@ function registerSendTool(ctx, root, config, knownSessionsFor) {
       // would turn every send into an explicit queue request, which peers that
       // predate that wire choice reject instead of treating as "do not wait".
       const header = await senderHeader(sessionId)
-      const named = header.split('\n').find(line => line.startsWith('来源对话　'))
-      const envelope = named === undefined ? '' : named.slice('来源对话　'.length)
+      // A bare id is not an address; the package needs the four-part one to
+      // authenticate the sender (a bare label for a dsh source is rejected).
+      const identity = localIdentity(root)
+      const envelope = identity === null ? ''
+        : 'chat://' + identity.deviceId + '/dsh/' + ((await known(sessionId)) ?? sessionId)
       const result = await sendThroughPackage(root, usableId, {
         to, text: header + '\n\n' + text, waitIdle: args?.waitIdle,
         ...(usableId === undefined ? {} : { registeredSession: usableId }),

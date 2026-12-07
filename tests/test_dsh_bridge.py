@@ -37,6 +37,11 @@ class BridgeSourceTests(unittest.TestCase):
         self.assertIn("未确认是原聊天，不回信也可以", self.source)
         self.assertIn("dsh-sessions.json", self.source)
 
+    def test_the_package_envelope_is_a_four_part_address(self):
+        # Receivers reject a bare id as the source of a dsh letter, so the
+        # envelope the plugin hands the package must be a full address.
+        self.assertIn("'chat://' + identity.deviceId + '/dsh/'", self.source)
+
     def test_skill_does_not_send_people_to_widen_permissions(self):
         skill = (BRIDGE / "skill" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("不要为了发信去改会话权限", skill)
