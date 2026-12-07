@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import dsh
+import dsh_transport
 import host_adapters
 import send  # noqa: F401 - registers the dsh adapter in this process
 from workbuddy import BridgeError
@@ -39,6 +40,9 @@ class FakeTransport:
                  if query.casefold() in item.get("title", "").casefold()]
         return {"chats": chats, "complete": True}
 
+    def health(self):
+        return {"protocol": 1}
+
     def send(self, message_id, session_id, text, source, mode="queue"):
         if self.fail is not None:
             raise self.fail
@@ -64,7 +68,8 @@ class AdapterTests(unittest.TestCase):
         return transport
 
     def test_capabilities_are_mechanism_only(self):
-        caps = self.adapter.capabilities()
+        with mock.patch.object(self.adapter, "is_installed", return_value=True):
+            caps = self.adapter.capabilities()
         self.assertEqual(caps["software"], "dsh")
         self.assertIsNone(caps["available"])
         self.assertIsNone(caps["verified_at"])
@@ -73,6 +78,84 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(caps["busy_insert_supported"])
         self.assertTrue(caps["create_chat_supported"])
         self.assertIsNone(caps["create_chat_reason"])
+
+    def test_acp_creation_uses_only_allowlisted_cwd_then_sends_to_the_real_dsh_chat(self):
+        from uuid import uuid4
+        assigned = str(uuid4())
+        transport = self.use(FakeTransport([{"sessionId": assigned, "title": "", "cwd": str(self.root.resolve())}]))
+        self.local["dsh_workspaces"] = {"研究": str(self.root)}
+        permit = {"operation": "create_chat", "ticket": "fixture-ticket"}
+        authorized = {"action": "task", "task_id": "creation-message", "create_options": {"workspace": "研究"}}
+        with mock.patch.object(self.adapter, "_cli", return_value="fixture-dsh"), \
+             mock.patch("delivery_ticket.consume_local", return_value=authorized) as consume, \
+             mock.patch("dsh._acp_create", new=mock.AsyncMock(return_value=(assigned, None))) as create:
+            result = asyncio.run(self.adapter.create_chat("temporary-ref", "hello", "creation-message",
+                                                          permit=permit))
+        create.assert_awaited_once_with("fixture-dsh", str(self.root.resolve()))
+        self.assertEqual(consume.call_args.args[-1], "create_chat")
+        self.assertEqual([item["session_id"] for item in transport.sent], [assigned])
+        self.assertEqual(result["receipt"]["created_conversation_id"], assigned)
+        self.assertEqual(result["receipt"]["state"], "accepted")
+
+    def test_model_route_is_taken_from_its_native_option_and_must_be_restored(self):
+        from uuid import uuid4
+        assigned = str(uuid4())
+        configured = {"provider": "provider-a", "model": "common-model"}
+        catalog = {"configOptions": [{"id": "model", "type": "select", "options": [
+            {"group": provider, "options": [{"value": json.dumps([provider, "common-model"])}]}
+            for provider in ("provider-a", "provider-b")
+        ]}]}
+        with self.assertRaises(ValueError):
+            dsh._choose_model(catalog, "common-model")
+        value, route = dsh._choose_model(catalog, "provider-a/common-model")
+        self.assertEqual(json.loads(value), ["provider-a", "common-model"])
+        self.assertEqual(route, configured)
+        self.local["dsh_workspaces"] = {"default": str(self.root)}
+        permit = {"operation": "create_chat", "ticket": "fixture-ticket"}
+        authorized = {"action": "task", "task_id": "creation-message", "create_options": {"model": "provider-a/common-model"}}
+        for selection, state in ((configured, "accepted"), (None, "uncertain")):
+            with self.subTest(selection=selection):
+                bridge = self.use(FakeTransport([{"sessionId": assigned, "title": "", "cwd": str(self.root.resolve())}]))
+                with mock.patch.object(self.adapter, "_cli", return_value="fixture-dsh"), \
+                     mock.patch("delivery_ticket.consume_local", return_value=authorized), \
+                     mock.patch("dsh._acp_create", new=mock.AsyncMock(return_value=(assigned, selection))) as create:
+                    result = asyncio.run(self.adapter.create_chat("temporary-ref", "hello", "creation-message",
+                                                                  permit=permit))
+                create.assert_awaited_once_with("fixture-dsh", str(self.root.resolve()), model="provider-a/common-model")
+                self.assertEqual(result["receipt"]["state"], state)
+                self.assertEqual(result["receipt"]["created_conversation_id"], assigned)
+                self.assertEqual(len(bridge.sent), int(state == "accepted"))
+
+    def test_acp_saves_and_closes_the_selected_session_before_returning(self):
+        from uuid import uuid4
+        assigned = str(uuid4())
+        model_value = '["provider","fixture-model"]'
+        option = {"id": "model", "type": "select", "options": [{"value": model_value}]}
+        replies = [
+            {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}, "close": {}}}},
+            {"sessionId": assigned, "configOptions": [option]},
+            {"configOptions": [{**option, "currentValue": model_value}]},
+            {},
+            {"configOptions": [{**option, "currentValue": model_value}]},
+            {},
+        ]
+        process = mock.Mock()
+        process.stdin.drain = mock.AsyncMock()
+        process.stdout.readline = mock.AsyncMock(side_effect=[
+            json.dumps({"id": ident, "jsonrpc": "2.0", "result": result}).encode() + b"\n"
+            for ident, result in enumerate(replies, 1)
+        ])
+        process.wait = mock.AsyncMock(return_value=0)
+        with mock.patch("dsh.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=process)):
+            result = asyncio.run(dsh._acp_create("fixture-dsh", str(self.root), model="provider/fixture-model"))
+        self.assertEqual(result, (assigned, {"provider": "provider", "model": "fixture-model"}))
+        requests = [json.loads(call.args[0]) for call in process.stdin.write.call_args_list]
+        self.assertEqual([event["method"] for event in requests],
+                         ["initialize", "session/new", "session/set_config_option", "session/close",
+                          "session/resume", "session/close"])
+        self.assertEqual(requests[2]["params"], {"sessionId": assigned, "configId": "model", "value": model_value})
+        self.assertEqual(requests[3]["params"], {"sessionId": assigned})
+        self.assertEqual(requests[4]["params"], {"sessionId": assigned, "cwd": str(self.root), "mcpServers": []})
 
     def test_current_chat_reads_session_identity_and_rejects_missing(self):
         self.use(FakeTransport())
@@ -106,9 +189,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(receipt["receipt"]["state"], "accepted")
         self.assertEqual(receipt["receipt"]["stage"], "native_host")
         text = transport.sent[0]["text"]
-        self.assertIn("【A2A 来信，来自 codex / chat://pc/codex/abc，回信给 chat://pc/codex/abc】", text)
-        self.assertIn("正文", text)
-        self.assertIn("send.", text)
+        self.assertEqual(text, "来源　codex\n来源对话　chat://pc/codex/abc\n\n正文")
 
     def test_running_target_reports_queued(self):
         transport = self.use(FakeTransport(state="queued", running=True))
@@ -158,6 +239,7 @@ class AdapterTests(unittest.TestCase):
     def test_create_chat_spends_the_create_permit_and_returns_the_new_address(self):
         transport = self.use(FakeTransport())
         transport.created = []
+        transport.health = lambda: {"protocol": 1, "features": {"create": True}}
         transport.create = lambda message_id, text, source, cwd=None, agent_preset=None: (
             transport.created.append({"message_id": message_id, "text": text, "source": source})
             or {"sessionId": "session-11111111-2222-3333-4444-555555555555",
@@ -167,16 +249,16 @@ class AdapterTests(unittest.TestCase):
         fresh = "00000000-0000-4000-8000-000000000000"
         with mock.patch("delivery_ticket.consume_local",
                         return_value={"action": "task", "operation": "create_chat",
-                                      "create_marker": "a" * 32}) as consume:
+                                      "task_id": "msg-create", "create_marker": "a" * 32}) as consume:
             receipt = asyncio.run(self.adapter.deliver(
                 fresh, payload, "msg-create",
                 permit={"ticket": "opaque", "operation": "create_chat"}))
-        self.assertEqual(consume.call_args.kwargs["operation"], "create_chat")
+        self.assertEqual(consume.call_args.args[-1], "create_chat")
         self.assertNotIn("session_id", transport.created[0])
         self.assertEqual(receipt["receipt"], {
             "state": "accepted", "stage": "native_host", "native_id": "msg-create",
             "created_conversation_id": "session-11111111-2222-3333-4444-555555555555"})
-        self.assertIn("【A2A 来信", transport.created[0]["text"])
+        self.assertEqual(transport.created[0]["text"], "来源　codex\n来源对话　chat://pc/codex/abc\n\n首信")
         # Creation must not probe or wait on an address that does not exist yet.
         self.assertEqual(transport.sent, [])
 
@@ -186,9 +268,26 @@ class AdapterTests(unittest.TestCase):
                                      "created_conversation_id": "session-11111111-2222-3333-4444-555555555555"})
         self.assertEqual(receipt["created_conversation_id"],
                          "session-11111111-2222-3333-4444-555555555555")
-        with self.assertRaises(BridgeError):
-            normalize_receipt({"state": "accepted", "stage": "native_host",
-                               "created_conversation_id": "session-not-a-uuid"})
+        transport = object.__new__(dsh_transport.DshTransport)
+        with mock.patch.object(transport, "_request", return_value={
+                "sessionId": "session-not-a-uuid", "state": "accepted"}):
+            with self.assertRaises(BridgeError) as error:
+                transport.create("msg", "hello", "codex")
+        self.assertEqual(error.exception.state, "uncertain")
+
+    def test_failed_bridge_creation_never_submits_a_second_creation_to_acp(self):
+        transport = self.use(FakeTransport())
+        transport.health = lambda: {"protocol": 1, "features": {"create": True}}
+        transport.create = mock.Mock(side_effect=BridgeError("link lost", "uncertain"))
+        permit = {"operation": "create_chat", "ticket": "fixture-ticket"}
+        authorized = {"action": "task", "task_id": "creation-message"}
+        with mock.patch("delivery_ticket.consume_local", return_value=authorized), \
+             mock.patch("dsh._acp_create", new=mock.AsyncMock()) as create:
+            with self.assertRaises(BridgeError) as error:
+                asyncio.run(self.adapter.create_chat("temporary-ref", "hello", "creation-message", permit=permit))
+        self.assertEqual(error.exception.state, "uncertain")
+        transport.create.assert_called_once()
+        create.assert_not_called()
 
     def test_permit_for_another_action_is_rejected(self):
         self.use(FakeTransport())

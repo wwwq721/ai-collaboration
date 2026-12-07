@@ -202,11 +202,13 @@ async function loopbackSend(endpoint, payload) {
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(35000),
     })
-    if (!response.ok) return null
-    return await response.json()
-  } catch {
-    return null
-  }
+    const data = await response.json()
+    if (response.ok && data?.ok === true && ['accepted', 'queued'].includes(data.state)
+      && data.nativeId === payload.messageId) return data
+    if ([400, 401, 403, 404, 405, 409].includes(response.status)
+      && data?.state === 'not_sent') return null
+  } catch {}
+  return { state: 'uncertain' }
 }
 
 function registerSendTool(ctx, root, config) {
@@ -267,18 +269,21 @@ function registerSendTool(ctx, root, config) {
         if (endpoint !== null) {
           const messageId = randomUUID()
           const from = 'chat://' + identity.deviceId + '/dsh/' + sessionId
-          const letter = '【AI 来信，来自 ' + from + '，回信给 ' + from + '】\n' + text
+          const letter = '来源　dsh\n来源对话　' + from + '\n\n' + text
           const data = await loopbackSend(endpoint, {
             messageId,
             sessionId: targetSession,
             text: letter,
             mode: 'queue',
           })
-          if (data !== null && data.ok === true) {
+          if (data?.state === 'uncertain') {
+            return { state: 'uncertain', stage: 'relay', message_id: messageId }
+          }
+          if (data !== null) {
             return {
-              state: typeof data.state === 'string' ? data.state : 'accepted',
+              state: data.state,
               to,
-              stage: 'native_host',
+              stage: data.state === 'queued' ? 'host_queue' : 'native_host',
               route: 'loopback',
               message_id: messageId,
               native_id: typeof data.nativeId === 'string' ? data.nativeId : messageId,
@@ -528,7 +533,7 @@ export function apply(ctx, rawConfig) {
         dsh: null,
         features: {
           sessions: true, state: true, prompt: true, steer: true,
-          cold_resume: true, dedupe: true, create: true,
+          cold_resume: true, dedupe: true, create: typeof sessions.create === 'function',
         },
       })
     })
@@ -552,6 +557,7 @@ export function apply(ctx, rawConfig) {
     // when a person opens a new chat. The package has no other way in: the GUI's
     // /api route is behind its own trust check, so a raw host request is 401.
     const createSession = async (req, res) => {
+      if (typeof sessions.create !== 'function') return fail(res, 405, 'create-unavailable')
       let body
       try {
         body = await readJson(req)
@@ -586,13 +592,19 @@ export function apply(ctx, rawConfig) {
         writeJson(res, 200, { ok: true, sessionId, state: 'created', nativeId: null })
         return
       }
-      await sessions.prompt({
-        requestId: messageId,
-        sessionId,
-        mode,
-        content: [{ type: 'text', text }],
-        ...(config.clientTimeZone === undefined ? {} : { clientTimeZone: config.clientTimeZone }),
-      }, AbortSignal.timeout(30000))
+      try {
+        await sessions.prompt({
+          requestId: messageId,
+          sessionId,
+          mode,
+          content: [{ type: 'text', text }],
+          ...(config.clientTimeZone === undefined ? {} : { clientTimeZone: config.clientTimeZone }),
+        }, AbortSignal.timeout(30000))
+      } catch {
+        // The conversation already exists. Preserve its ID even if the first letter is uncertain.
+        writeJson(res, 200, { ok: true, sessionId, state: 'created', nativeId: messageId })
+        return
+      }
       writeJson(res, 200, { ok: true, sessionId, state: 'accepted', nativeId: messageId, running: false })
     }
 

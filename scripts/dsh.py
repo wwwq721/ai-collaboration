@@ -1,19 +1,15 @@
-"""DSH native-chat adapter over the package's local collaboration bridge.
-
-The bridge is the only DSH-specific native entry: it runs inside the DSH Host,
-calls the Host session service, and exposes a bounded loopback protocol. This
-adapter keeps the package's five-method contract, so the center, addressing,
-receipts and queue never learn about DSH internals.
-"""
+"""DSH native-chat adapter. The local bridge delivers; the bridge and ACP provide different creation options."""
 import asyncio
 import json
 import os
 import re
+import shutil
 import time
+import uuid
 from pathlib import Path
 
 import dsh_transport
-from message_delivery import encode_payload
+from message_delivery import creation_options, encode_payload
 from workbuddy import BridgeError
 
 
@@ -37,6 +33,119 @@ def _chats(local, entries):
     return result
 
 
+def _model_option(config):
+    options = config.get("configOptions")
+    if isinstance(options, list):
+        for option in options:
+            if isinstance(option, dict) and option.get("id") == "model" and option.get("type") == "select":
+                return option
+    raise ValueError("DSH ACP did not advertise model selection")
+
+
+def _choose_model(config, requested):
+    options = _model_option(config).get("options")
+    if not isinstance(options, list):
+        raise ValueError("DSH ACP did not list model options")
+    matches = {}
+    for group in options:
+        if not isinstance(group, dict):
+            continue
+        entries = group.get("options", [group])
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            value = entry.get("value") if isinstance(entry, dict) else None
+            if not isinstance(value, str):
+                continue
+            try:
+                route = json.loads(value)
+            except ValueError:
+                continue
+            if (isinstance(route, list) and len(route) == 2
+                    and all(isinstance(part, str) and part for part in route)
+                    and requested in (value, "/".join(route), route[1])):
+                matches[value] = {"provider": route[0], "model": route[1]}
+    if len(matches) != 1:
+        raise ValueError("DSH ACP could not uniquely resolve the requested model")
+    return next(iter(matches.items()))
+
+
+async def _acp_create(executable, cwd, model=None):
+    """Open one durable session with the installed ACP CLI and release its writer."""
+    env_keys = {"PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOMEDRIVE",
+                "HOMEPATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+                "LANG", "LC_ALL", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in env_keys}
+    try:
+        process = await asyncio.create_subprocess_exec(
+            executable, "--profile", "acp", cwd=cwd, env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+    except OSError as error:
+        raise BridgeError("无法启动本机 DSH ACP，未建聊天") from error
+
+    async def rpc(method, params, request_id):
+        request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        process.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
+        await process.stdin.drain()
+        while line := await process.stdout.readline():
+            message = json.loads(line)
+            if isinstance(message, dict) and message.get("id") == request_id:
+                result = message.get("result")
+                if message.get("jsonrpc") == "2.0" and isinstance(result, dict):
+                    return result
+                break
+        raise ValueError("DSH ACP did not return a matching result")
+
+    submitted = False
+    chat_id = None
+    try:
+        async with asyncio.timeout(25):
+            negotiated = await rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, 1)
+            if negotiated.get("protocolVersion") != 1:
+                raise ValueError("DSH ACP protocol mismatch")
+            if model is not None:
+                advertised = negotiated.get("agentCapabilities") or {}
+                lifecycle = advertised.get("sessionCapabilities") or {}
+                if not all(isinstance(lifecycle.get(method), dict) for method in ("close", "resume")):
+                    raise ValueError("DSH ACP cannot verify the persisted model")
+            submitted = True
+            result = await rpc("session/new", {"cwd": cwd, "mcpServers": []}, 2)
+            assigned = result.get("sessionId")
+            if str(uuid.UUID(assigned)) != assigned:
+                raise ValueError("DSH ACP did not return the expected native session ID")
+            chat_id = assigned
+            if model is None:
+                return chat_id, None
+            value, selected = _choose_model(result, model)
+            changed = await rpc("session/set_config_option", {
+                "sessionId": chat_id, "configId": "model", "value": value,
+            }, 3)
+            if _model_option(changed).get("currentValue") != value:
+                raise ValueError("DSH ACP did not confirm the model")
+            await rpc("session/close", {"sessionId": chat_id}, 4)
+            restored = await rpc("session/resume", {"sessionId": chat_id, "cwd": cwd, "mcpServers": []}, 5)
+            await rpc("session/close", {"sessionId": chat_id}, 6)
+            if _model_option(restored).get("currentValue") != value:
+                raise ValueError("DSH ACP did not restore the selected model")
+            return chat_id, selected
+    except (OSError, ValueError, TypeError, AttributeError, TimeoutError) as error:
+        if chat_id is not None:
+            return chat_id, None
+        raise BridgeError("DSH ACP 无法确认新建结果" if submitted else "DSH ACP 未完成连接，未建聊天",
+                          "uncertain" if submitted else "not_sent") from error
+    finally:
+        process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), 3)
+        except TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+
+
 class DSHAdapter:
     """Five-method native adapter; construction performs no I/O."""
 
@@ -55,8 +164,19 @@ class DSHAdapter:
         return {"device_id": self.local.get("device_id"), "software": "dsh",
                 "conversation_id": chat_id}
 
+    def _cli(self):
+        from host_registry import software_paths
+        recorded = software_paths(self.root, "dsh").get("acp_cli", {})
+        for candidate in (self.local.get("dsh_cli"), recorded.get("path"), shutil.which("dsh")):
+            if isinstance(candidate, str):
+                path = Path(candidate)
+                if path.is_absolute() and path.is_file():
+                    return str(path.resolve())
+        return None
+
     def capabilities(self):
         # Mechanism declaration only: no live host handshake is implied.
+        installed = self.is_installed()
         return {
             "software": "dsh", "available": None, "target_original_chat": True,
             "idle_wake": True, "busy_policy": "wait_or_native_queue",
@@ -66,9 +186,9 @@ class DSHAdapter:
             "safe_native_queue": True, "busy_insert_supported": False,
             "current_chat_supported": True, "verify_target_supported": True,
             "find_chats_supported": True, "directory_fields": ["title", "id", "group"],
-            "directory_complete": True, "create_chat_supported": True,
-            "create_chat_fields": ["cwd", "agentPreset"],
-            "create_chat_reason": None,
+            "directory_complete": True, "create_chat_supported": installed,
+            "create_chat_reason": None if installed else "需要已启用的本机 DSH 协作桥",
+            "create_options": {"workspace": "directory", "model": True} if self._cli() else {},
             "wait_delivery": True,
         }
 
@@ -101,7 +221,7 @@ class DSHAdapter:
         return verified
 
     def _text(self, text, source):
-        address = source or "A2A"
+        origin = address = source or "A2A"
         if isinstance(text, str) and text.startswith("{"):
             try:
                 payload = json.loads(text)
@@ -112,16 +232,9 @@ class DSHAdapter:
                 address = payload["source_conversation"]
                 text = payload["message"]
                 origin = payload["source"]
-            else:
-                origin = source or "A2A"
-        else:
-            origin = source or "A2A"
         if not isinstance(text, str) or not text.strip():
             raise BridgeError("正文不能为空")
-        body = "【A2A 来信，来自 " + origin + " / " + address + "，回信给 " + address + "】\n" + text
-        if self.root.is_dir():
-            script = "send.ps1" if os.name == "nt" else "send.sh"
-            body += "\n\n（回信：在包目录运行 " + script + " \"" + address + "\" \"正文\"；包目录 " + str(self.root) + "）"
+        body = f"来源　{origin}\n来源对话　{address}\n\n{text}"
         if len(body.encode("utf8")) > MAX_BODY_BYTES:
             raise BridgeError("DSH 来信超过长度上限，未发送")
         return body
@@ -132,10 +245,9 @@ class DSHAdapter:
         if (not isinstance(chat_id, str) or not chat_id
                 or chat_id in {"", "0"} or len(chat_id) > 200):
             raise BridgeError("DSH 原聊天编号无效")
+        if isinstance(permit, dict) and permit.get("operation") == "create_chat":
+            return await self.create_chat(chat_id, text, message_id, source, wait_idle, permit)
         body = self._text(text, source)
-        creating = isinstance(permit, dict) and permit.get("operation") == "create_chat"
-        if creating:
-            return await self._create(chat_id, text, body, message_id, source, permit)
         await asyncio.to_thread(self.verify_target, chat_id)
         if isinstance(wait_idle, bool) or not isinstance(wait_idle, int) or not 0 <= wait_idle <= 600:
             raise BridgeError("等待空闲秒数无效")
@@ -147,6 +259,9 @@ class DSHAdapter:
                 consume_local, self.local, permit, self._peer(chat_id), message_id, text)
             if claimed.get("action") != "task":
                 raise BridgeError("后台未许可该 DSH 原聊天的投递")
+        return {"receipt": await self._send_body(chat_id, body, message_id, source)}
+
+    async def _send_body(self, chat_id, body, message_id, source):
         transport = self._bridge()
         result = await asyncio.to_thread(
             transport.send, message_id, chat_id, body, source or "A2A", "queue")
@@ -158,24 +273,77 @@ class DSHAdapter:
         else:
             receipt = {"state": "accepted", "stage": "native_host",
                        "native_id": result.get("nativeId") or message_id}
-        return {"receipt": receipt}
+        return receipt
 
-    async def _create(self, chat_id, text, body, message_id, source, permit):
-        """Create one ordinary Session, then deliver the first letter to it."""
+    def _new_directory(self, name):
+        choices = self.local.get("dsh_workspaces", {})
+        if name is None and (not isinstance(choices, dict) or "default" not in choices):
+            directory = self.root / "runtime" / "dsh-workspace"
+            directory.mkdir(parents=True, exist_ok=True)
+        else:
+            value = choices.get(name or "default") if isinstance(choices, dict) else None
+            if not isinstance(value, str) or not Path(value).is_absolute():
+                raise BridgeError("DSH 新聊天只能选择接收设备登记的工作目录名称")
+            directory = Path(value)
+        if not directory.is_dir():
+            raise BridgeError("DSH 选定的工作目录不存在")
+        return str(directory.resolve(strict=True))
+
+    async def create_chat(self, chat_id, text, message_id, source="", wait_idle=300, permit=None):
         from delivery_ticket import consume_local
+        from host_registry import record_software_path
+
+        if not isinstance(message_id, str) or not _MESSAGE_ID.fullmatch(message_id):
+            raise BridgeError("DSH 创建需要可核对的唯一消息号")
+        if not isinstance(permit, dict) or permit.get("operation") != "create_chat":
+            raise BridgeError("DSH 新建需要后台签发的一次性许可")
+        body = self._text(text, source)
+        bridge = self._bridge()
+        health = await asyncio.to_thread(bridge.health)
         claimed = await asyncio.to_thread(
-            consume_local, self.local, permit, self._peer(chat_id), message_id, text,
-            operation="create_chat")
-        if claimed.get("action") != "task":
-            raise BridgeError("后台未许可该 DSH 新建聊天")
-        transport = self._bridge()
-        result = await asyncio.to_thread(
-            transport.create, message_id, body, source or "A2A")
-        self._remember_path()
-        created = result["sessionId"]
-        return {"receipt": {"state": "accepted", "stage": "native_host",
-                            "native_id": result.get("nativeId") or message_id,
-                            "created_conversation_id": created}}
+            consume_local, self.local, permit, self._peer(chat_id), message_id, text, "create_chat")
+        if claimed.get("action") != "task" or claimed.get("task_id") != message_id:
+            raise BridgeError("后台未许可该 DSH 新建请求")
+        options = creation_options(claimed.get("create_options"), self.capabilities())
+        features = health.get("features")
+        workspaces = self.local.get("dsh_workspaces")
+        configured_default = isinstance(workspaces, dict) and "default" in workspaces
+        if (not options and not configured_default and isinstance(features, dict)
+                and features.get("create") is True):
+            result = await asyncio.to_thread(bridge.create, message_id, body, source or "A2A")
+            state = result["state"]
+            if state == "created":
+                receipt = {"state": "uncertain", "stage": "relay"}
+            else:
+                receipt = {"state": state, "stage": "host_queue" if state == "queued" else "native_host",
+                           "native_id": result.get("nativeId") or message_id}
+            self._remember_path()
+            return {"receipt": {**receipt, "created_conversation_id": result["sessionId"]}}
+        executable = self._cli()
+        if not executable:
+            raise BridgeError("DSH ACP 命令行未就绪，未建聊天")
+        model = options.get("model")
+        try:
+            cwd = self._new_directory(options.get("workspace"))
+        except OSError as error:
+            raise BridgeError("DSH 无法使用选定的工作目录，未建聊天") from error
+        assigned, selected = await _acp_create(executable, cwd, **({"model": model} if model is not None else {}))
+        record_software_path(self.root, "dsh", "acp_cli", executable, "native_cli")
+        try:
+            session = await asyncio.to_thread(bridge.session, assigned)
+            directory = await asyncio.to_thread(bridge.sessions)
+            matches = [item for item in directory["chats"] if item.get("sessionId") == assigned]
+            native_cwd = matches[0].get("cwd") if len(matches) == 1 else None
+            if (session.get("sessionId") != assigned or session.get("exists") is not True
+                    or session.get("origin") == "subagent" or not isinstance(native_cwd, str)
+                    or Path(native_cwd).resolve() != Path(cwd)):
+                raise BridgeError("DSH 桌面未核验新聊天的实际目录")
+            if model is not None and selected is None:
+                raise BridgeError("DSH 未核验新聊天保存后的模型")
+            receipt = await self._send_body(assigned, body, message_id, source)
+        except (BridgeError, OSError, ValueError):
+            receipt = {"state": "uncertain", "stage": "relay"}
+        return {"receipt": {**receipt, "created_conversation_id": assigned}}
 
     def wait_for_idle(self, chat_id, seconds):
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:

@@ -116,6 +116,7 @@ class Mailbox:
                                ("external_result_state", "TEXT"),
                                ("operation", "TEXT NOT NULL DEFAULT 'deliver'"),
                                ("create_marker", "TEXT"), ("created_conversation_id", "TEXT"), ("codex_input", "TEXT"),
+                               ("create_options", "TEXT"),
                                ("codex_input_expires", "REAL")]:
                 if name not in columns:
                     db.execute("ALTER TABLE replies ADD COLUMN " + name + " " + kind)
@@ -173,17 +174,20 @@ class Mailbox:
         return address
 
     def claim_message(self, task_id, agent, conversation, owner, message_id, instance,
-                      source_ref, target_ref, request_hash, operation="deliver"):
+                      source_ref, target_ref, request_hash, operation="deliver", create_options=None):
         """Reserve a native handoff before issuing it; duplicates only read its receipt."""
         from access_policy import chat_ref
         from chat_address import MAX_ADDRESS_LENGTH
+        from message_delivery import creation_options
+        options = creation_options(create_options)
         source_ref, target_ref = chat_ref(source_ref), chat_ref(target_ref)
         if (not isinstance(agent, str) or not 0 < len(agent) <= MAX_ADDRESS_LENGTH
                 or not all(isinstance(v, str) and 0 < len(v) <= 512
                            for v in (task_id, conversation, owner, message_id, instance))
                 or not isinstance(request_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", request_hash)
                 or operation not in {"deliver", "create_chat"}
-                or operation == "create_chat" and not self.limits.native_v2):
+                or operation == "create_chat" and not self.limits.native_v2
+                or options and operation != "create_chat"):
             raise BridgeError("消息登记字段无效")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -192,8 +196,9 @@ class Mailbox:
             if old:
                 if (old["request_hash"] != request_hash or old["operation"] != operation
                         or json.loads(old["source_ref"]) != source_ref
-                        or json.loads(old["target_ref"]) != target_ref):
-                    raise BridgeError("消息编号与已登记的目标或正文冲突")
+                        or json.loads(old["target_ref"]) != target_ref
+                        or json.loads(old["create_options"] or "{}") != options):
+                    raise BridgeError("消息编号与已登记的目标、创建选项或正文冲突")
                 return dict(old), False
             if db.execute("SELECT 1 FROM replies WHERE task_id=? OR (agent=? AND owner=? AND message_id=?)",
                           (task_id, agent, owner, message_id)).fetchone():
@@ -202,14 +207,15 @@ class Mailbox:
                 raise BridgeError("当前待投递消息已达上限")
             self.limits.check_storage(db, self.path.parent, stored_bytes(
                 task_id, "MSG-" + task_id, agent, conversation, owner, message_id, instance,
-                json.dumps(source_ref), json.dumps(target_ref), request_hash, operation))
+                json.dumps(source_ref), json.dumps(target_ref), request_hash, operation, json.dumps(options)))
             create_marker = secrets.token_hex(16) if operation == "create_chat" else None
             db.execute(
                 "INSERT INTO replies(task_id,address,agent,conversation,owner,message_id,instance,state,result,"
-                "created,source_ref,target_ref,mode,request_hash,receipt_state,receipt_stage,operation,create_marker) "
-                "VALUES(?,?,?,?,?,?,?,'waiting',NULL,?,?,?,'message',?,'waiting','relay',?,?)",
+                "created,source_ref,target_ref,mode,request_hash,receipt_state,receipt_stage,operation,create_marker,create_options) "
+                "VALUES(?,?,?,?,?,?,?,'waiting',NULL,?,?,?,'message',?,'waiting','relay',?,?,?)",
                 (task_id, "MSG-" + task_id, agent, conversation, owner, message_id, instance, time.time(),
-                 json.dumps(source_ref), json.dumps(target_ref), request_hash, operation, create_marker))
+                 json.dumps(source_ref), json.dumps(target_ref), request_hash, operation, create_marker,
+                 json.dumps(options) if options else None))
             self.limits.check_storage(db, self.path.parent)
             return dict(db.execute("SELECT * FROM replies WHERE task_id=?", (task_id,)).fetchone()), True
 
@@ -240,7 +246,15 @@ class Mailbox:
         receipt = normalize_receipt(receipt)
         current = row["receipt_state"] or "waiting"
         old = normalize_receipt(self._receipt_result(row))
-        if current in {"accepted", "queued", "not_sent"}:
+        finalizes_creation = (row["operation"] == "create_chat" and current == "queued"
+                             and not old.get("created_conversation_id") and old.get("native_id")
+                             and receipt.get("created_conversation_id") and receipt["state"] in {"accepted", "uncertain"}
+                             and receipt.get("native_id") == old["native_id"])
+        if (row["operation"] == "create_chat" and old.get("created_conversation_id")
+                and receipt["state"] == "queued" and not receipt.get("created_conversation_id")
+                and receipt.get("native_id") == old.get("native_id")):
+            return self._receipt_result(row)
+        if current in {"accepted", "queued", "not_sent"} and not finalizes_creation:
             if receipt["state"] in {"waiting", "uncertain"}:
                 return self._receipt_result(row)
             if old != receipt:

@@ -196,6 +196,15 @@ async function main() {
       // Only the opaque ticket's persisted backend binding supplies this marker.
       // Peer tags and unapproved permit/input extras never supply authority.
       createMarker = permission.create_marker;
+      const model = permission.create_options?.model;
+      if (model !== undefined) {
+        if (typeof model !== "string" || !model.trim()) throw new Error("后台未确认模型编号");
+        const catalog = await request("wb:models:list", [{ scope: "conversation" }]);
+        if (!Array.isArray(catalog?.items) || !catalog.items.some(entry =>
+          (entry?.id === model || entry?.modelId === model) && entry.disabled !== true && entry.available !== false)) {
+          throw new Error("WorkBuddy 未确认该模型可用，未新建");
+        }
+      }
       creationSubmitted = true;
       snapshot = await request("wb:conversations:create", [{
         conversationId: input.conversationId, transport: "local", origin: "desktop", kind: "task",
@@ -204,6 +213,16 @@ async function main() {
       // An empty/ambiguous create reply does not become a first-send attempt.
       // Recovery, if implemented later, must be a separate metadata-only step.
       checkCreated(snapshot);
+      if (model !== undefined) {
+        await request("wb:conversations:configSetModel", [input.conversationId, model]);
+        snapshot = await request("wb:conversations:get", [input.conversationId]);
+        checkCreated(snapshot);
+        // The local setter acknowledges persistence. A new chat's get result can omit the model.
+        const configuredModel = snapshot.info.desiredConfig?.model;
+        if (configuredModel !== undefined && configuredModel !== model) {
+          throw new Error("WorkBuddy 未确认新聊天的指定模型");
+        }
+      }
     }
     const finish = result => creating ? {...result, created_chat: {
       device_id: input.target.device_id, software: "workbuddy", conversation_id: input.conversationId,

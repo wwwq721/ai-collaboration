@@ -6,6 +6,9 @@
     [int]$WaitIdle = 0,
     [switch]$DebugReceipt,
     [ValidateSet('insert','wait')][string]$Delivery,
+    [string]$Workspace,
+    [string]$Permission,
+    [string]$Model,
     [string]$MessageId
 )
 $ErrorActionPreference = 'Stop'
@@ -17,6 +20,11 @@ try {
     $request = @{mode=$mode; to=$To; text=$Text; wait_idle=$WaitIdle; debug=[bool]$DebugReceipt}
     if ($PSBoundParameters.ContainsKey('MessageId')) { $request.lookup_id = $MessageId }
     if ($PSBoundParameters.ContainsKey('Delivery')) { $request.delivery = $Delivery.ToLowerInvariant() }
+    $newChat = @{}
+    if ($PSBoundParameters.ContainsKey('Workspace')) { $newChat.workspace = $Workspace }
+    if ($PSBoundParameters.ContainsKey('Permission')) { $newChat.permission = $Permission }
+    if ($PSBoundParameters.ContainsKey('Model')) { $newChat.model = $Model }
+    if ($newChat.Count) { $request.create_options = $newChat }
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
     $request | ConvertTo-Json -Compress | & $local.python -X utf8 -B (Join-Path $PSScriptRoot 'scripts/send.py') --stdin
     exit $LASTEXITCODE

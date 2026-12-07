@@ -6,6 +6,7 @@ exception body or public package. Every operation is loopback-only.
 """
 import json
 import os
+import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -130,7 +131,7 @@ class DshTransport:
         except HTTPError as error:
             _raise_http(error)
         except (URLError, TimeoutError, OSError) as error:
-            ambiguous = method == "POST" and path.endswith("/messages")
+            ambiguous = method == "POST" and path.endswith(("/messages", "/sessions"))
             raise BridgeError(
                 "DSH 桥不可达，未确认本次投递" if ambiguous else "DSH 桥不可达，未执行本次操作",
                 "uncertain" if ambiguous else "not_sent",
@@ -173,6 +174,7 @@ class DshTransport:
                 "sessionId": item["sessionId"],
                 "title": item.get("title") if isinstance(item.get("title"), str) else "",
                 "running": item.get("running") if isinstance(item.get("running"), bool) else None,
+                **({"cwd": item["cwd"]} if isinstance(item.get("cwd"), str) else {}),
             })
         return {"chats": result, "complete": value["complete"]}
 
@@ -208,8 +210,12 @@ class DshTransport:
             payload["agentPreset"] = agent_preset
         value = self._request("POST", "/collab/dsh/v1/sessions", payload)
         session_id = value.get("sessionId")
-        if not isinstance(session_id, str) or not session_id or len(session_id) > 200:
-            raise BridgeError("DSH 桥没有返回新建聊天的编号，未确认本次投递", "uncertain")
+        try:
+            bare = session_id.removeprefix("session-")
+            if str(uuid.UUID(bare)) != bare:
+                raise ValueError("noncanonical DSH session ID")
+        except (AttributeError, ValueError) as error:
+            raise BridgeError("DSH 桥没有返回新建聊天的有效编号，未确认本次投递", "uncertain") from error
         if value.get("state") not in {"created", "accepted", "queued"}:
             raise BridgeError("DSH 桥未返回有效新建状态，未确认本次投递", "uncertain")
         return {"sessionId": session_id, "state": value["state"],

@@ -40,7 +40,7 @@ from a2a_runtime import TemporaryTaskStore, cleanup_once, cleanup_loop, configur
 from send import load_config
 from workbuddy import BridgeError
 from message_delivery import (DELIVERY_TIMING_SKILL_ID, MODE, SKILL_ID, activity_fields, business_payload, encode_payload,
-                              native_receipt, request_hash, validate_delivery)
+                              creation_options, native_receipt, request_hash, validate_delivery)
 from chat_address import (enabled as native_enabled, from_address, peer_from_ref,
                           NATIVE_PATH, NATIVE_SKILL_ID, ORIGIN_HEADER)
 
@@ -233,12 +233,13 @@ class DesktopExecutor(AgentExecutor):
                 raise InvalidParamsError("消息声明与认证来源不符")
         if source is None or not self.bridge.policy.check(source, self.peer)["contact"]:
             raise InvalidParamsError("消息来源或接收聊天未完成接入")
+        existing_native = self.native_messages and requested_create is not True
         requested_wait = metadata.get("collaboration_wait_idle")
+        minimum_wait = 0 if self.native_messages else 1
         if requested_wait is not None and (type(requested_wait) not in (int, float) or
-                not 1 <= requested_wait <= 600 or int(requested_wait) != requested_wait):
+                not minimum_wait <= requested_wait <= 600 or int(requested_wait) != requested_wait):
             raise InvalidParamsError("等待空闲秒数无效")
         requested_delivery = metadata.get("collaboration_delivery")
-        existing_native = self.native_messages and requested_create is not True
         if requested_delivery is not None and not existing_native:
             raise InvalidParamsError("只有发往已有原聊天的消息可选择投递方式")
         try:
@@ -247,7 +248,7 @@ class DesktopExecutor(AgentExecutor):
             raise InvalidParamsError(str(error)) from error
         delivery = None
         if existing_native:
-            delivery = requested_delivery or ("wait" if requested_wait is not None else "insert")
+            delivery = requested_delivery or ("wait" if requested_wait else "insert")
         task = new_task_from_user_message(context.message)
         try:
             record, fresh = self.mailbox.claim_message(
@@ -257,6 +258,7 @@ class DesktopExecutor(AgentExecutor):
                 request_hash=request_hash(self.peer, text, delivery=requested_delivery,
                                           wait_idle=int(requested_wait or 0)),
                 operation="create_chat" if self.peer.get("create_chat") is True else "deliver",
+                **({"create_options": self.peer["create_options"]} if self.peer.get("create_options") else {}),
             )
         except BridgeError as error:
             raise InvalidParamsError(str(error)) from error
@@ -495,8 +497,11 @@ class NativeExecutor(AgentExecutor):
         if not self.policy.native_ready(peer):
             raise InvalidParamsError("接收设备未配对或尚无可信原生适配器")
         create = metadata.get("collaboration_create")
+        options = metadata.get("collaboration_create_options")
         if create is not None and type(create) is not bool:
             raise InvalidParamsError("新建聊天标记须为显式布尔值")
+        if options is not None and create is not True:
+            raise InvalidParamsError("只有新建原聊天时可选择位置、权限或模型")
         if create is True:
             try:
                 if str(uuid.UUID(peer["conversation_id"])) != peer["conversation_id"]:
@@ -506,6 +511,9 @@ class NativeExecutor(AgentExecutor):
                     capabilities = await capabilities
                 if not isinstance(capabilities, dict) or capabilities.get("create_chat_supported") is not True:
                     raise BridgeError("该设备软件尚未接入新建聊天及返回可续接地址的能力")
+                checked = creation_options(options, capabilities)
+                if checked:
+                    peer["create_options"] = checked
             except (ValueError, TypeError, BridgeError) as error:
                 raise InvalidParamsError("无法新建目标聊天：" + str(error)) from error
             peer["create_chat"] = True
@@ -690,8 +698,19 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
                 allow_busy = capabilities.get("busy_insert_supported") is True
             permit = bridge.issue(task_id, target, encoded, task_id, "task", allow_busy, wait_idle, operation=operation)
             options = {"codex_server": codex_server} if codex_server is not None and target["software"] == "codex" else {}
-            return await deliver(root, local, target["alias"], encoded, task_id,
-                                 0 if allow_busy and delivery == "insert" else wait_idle, permit=permit, **options)
+            from host_adapters import CodexDesktopUnavailable
+            native_wait = 0 if allow_busy and delivery == "insert" else wait_idle
+            try:
+                return await deliver(root, local, target["alias"], encoded, task_id, native_wait, permit=permit, **options)
+            except CodexDesktopUnavailable as error:
+                # No host submission happened. Retire the unused permit before waiting.
+                bridge.tickets.discard(permit["ticket"])
+                if codex_server is None or not await codex_server.recover_desktop(root, error.executable):
+                    raise
+                if not bridge.decision(mailbox.row(task_id))["contact"]:
+                    raise BridgeError("实际投递前方向权限已失效") from None
+                permit = bridge.issue(task_id, target, encoded, task_id, "task", allow_busy, wait_idle, operation=operation)
+                return await deliver(root, local, target["alias"], encoded, task_id, native_wait, permit=permit, **options)
         if delivery == "wait" and wait_idle <= 0:
             raise BridgeError("等待当前轮的时限未配置，未投递")
         return await devices.deliver(target["device_id"], target["alias"], target["conversation_id"],
@@ -991,7 +1010,8 @@ def create_app(root, instance, deliver=native_deliver, shutdown=None):
         receipt = await asyncio.to_thread(mailbox.receipt_for, owner_of(sender), message_id, include_delivery_id=observe)
         if receipt is not None and observe:
             delivery_id = receipt.pop("delivery_id")
-            if receipt["stage"] != "external_service":
+            row = mailbox.row(delivery_id) if not receipt.get("created_conversation_id") else None
+            if receipt["stage"] != "external_service" and not (row and row["operation"] == "create_chat"):
                 receipt.update(await observe_delivery(receipt, delivery_id))
         if receipt is not None and request.query_params.get("include_result") == "1":
             receipt = {**receipt, "result": mailbox.external_result_for(owner_of(sender), message_id)}

@@ -38,7 +38,7 @@ ROOT_PUBLIC = frozenset({"SKILL.md", "send.ps1", "send.sh", "a2a.ps1", "setup.ps
                          "程序修改说明.md"})
 SCRIPT_NAMES = frozenset({
     "a2a_client.py", "a2a_launch.py", "a2a_runtime.py", "a2a_server.py", "a2a_state.py",
-    "a2a_transport.py", "access_policy.py", "codex_ipc.py", "collaboration_client.py", "device_pairing.py",
+    "a2a_transport.py", "access_policy.py", "codex_ipc.py", "codex_recovery.py", "collaboration_client.py", "device_pairing.py",
     "chat_address.py", "host_registry.py", "dsh.py", "dsh_transport.py",
     "delivery_ticket.py", "device_queue.py", "device_receiver.py", "host_adapters.py", "managed_egress.py", "minis.py", "message_delivery.py",
     "network_transport.py", "receiver_manager.py", "receiver.sh", "result_watcher.py", "send.py",
@@ -48,7 +48,7 @@ PUBLIC = ROOT_PUBLIC | frozenset("scripts/" + name for name in SCRIPT_NAMES)
 BRIDGE_FILES = frozenset({
     "dsh-bridge/package.json", "dsh-bridge/cordis.patch.yml", "dsh-bridge/index.js",
     "dsh-bridge/locale/en.json", "dsh-bridge/locale/zh.json", "dsh-bridge/icon.svg",
-    "dsh-bridge/docs/DETAIL.md"})
+    "dsh-bridge/docs/DETAIL.md", "dsh-bridge/docs/INSTALL.md", "dsh-bridge/skill/SKILL.md"})
 TEST_NAMES = frozenset({
     "test_a2a.py", "test_message_receipts.py", "test_message_client.py", "test_conversation_messages.py", "test_message_protocol.py", "test_message_setup.py", "test_access_policy.py", "test_background_delivery.py",
     "test_codex_ipc.py", "test_console.py", "test_device_permissions.py", "test_device_queue.py",

@@ -148,6 +148,15 @@ class NativeClientIntegration(unittest.IsolatedAsyncioTestCase):
         return [(entry, metadata_on_wire(entry["body"])) for entry in self.wire
                 if metadata_on_wire(entry["body"]) is not None]
 
+    async def test_explicit_queue_survives_cli_and_native_protocol(self):
+        source, target = chat("queue-source"), chat("queue-target")
+        with self.host(source), self.bridge_subprocess():
+            await asyncio.to_thread(send.run, {"to": to_address(target), "text": "queue", "queue": True}, self.root)
+            _, receipt = await self.settled(self.launches[0]["request"])
+        self.assertEqual(receipt["state"], "accepted")
+        self.assertEqual(len(self.sends_on_wire()), 1)
+        self.assertEqual(self.sends_on_wire()[0][1]["collaboration_wait_idle"], 0)
+
     def bridge_subprocess(self, root=None):
         """Run the actual child payload in this test's ASGI-capable event loop."""
         loop = asyncio.get_running_loop()
@@ -439,9 +448,12 @@ class NativeClientIntegration(unittest.IsolatedAsyncioTestCase):
         with self.host(source), self.bridge_directory(), self.bridge_subprocess(), \
              patch.object(NativeAdapter, "capabilities", return_value={
                  "software": "codex", "create_chat_supported": True,
+                 "create_options": {"workspace": "project", "permission": ["read-only"], "model": True},
              }):
             result = await asyncio.to_thread(send.run, {
                 "to": "new:codex", "text": "first message", "debug": True,
+                "create_options": {"workspace": "Existing Project", "permission": "read-only",
+                                   "model": "native-model"},
             }, self.root)
             status = await asyncio.to_thread(send.run, {
                 "mode": "status", "lookup_id": result["message_id"],
@@ -451,6 +463,8 @@ class NativeClientIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["to"], expected_address)
         self.assertNotEqual(self.calls[0]["target"]["conversation_id"], self.codex_created_id)
         self.assertEqual(len(self.sends_on_wire()), 1)
+        self.assertEqual(self.sends_on_wire()[0][1]["collaboration_create_options"],
+                         {"workspace": "Existing Project", "permission": "read-only", "model": "native-model"})
         with self.host(chat("different-sender")):
             other = await asyncio.to_thread(send.run, {
                 "mode": "status", "lookup_id": result["message_id"],
@@ -470,13 +484,16 @@ class NativeClientIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_remote_create_preflight_needs_no_target_adapter_at_sender(self):
         source = chat("remote-create-source")
-        capability = {"software": "future_app", "create_chat_supported": True}
+        capability = {"software": "future_app", "create_chat_supported": True,
+                      "create_options": {"workspace": "project", "permission": ["read-only"]}}
         with patch("collaboration_client.native_request", return_value=capability) as query, \
              patch("host_adapters.get_adapter", side_effect=AssertionError("sender loaded remote adapter")):
-            target = send.resolve_target(self.local, {}, "new:fixture-remote/future_app", peer_from_ref(source))
+            target = send.resolve_target(self.local, {}, "new:fixture-remote/future_app", peer_from_ref(source),
+                                         create_options={"workspace": "Fixture", "permission": "read-only"})
         self.assertEqual(ref_dict(target)["software"], "future_app")
         self.assertEqual(ref_dict(target)["device_id"], "fixture-remote")
         self.assertTrue(target["create_chat"])
+        self.assertEqual(target["create_options"], {"workspace": "Fixture", "permission": "read-only"})
         self.assertEqual(query.call_args.args[-2:], ("/collaboration/capabilities",
                                                     {"device_id": "fixture-remote", "software": "future_app"}))
 

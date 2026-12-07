@@ -45,7 +45,8 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
             return type("Adapter", (), {"capabilities": lambda this: {
                 "software": software, "create_chat_supported": (
                     software == "workbuddy" or software == "codex" and self.codex_created_id is not None
-                )}})()
+                ), "create_options": {"workspace": "project", "permission": ["read-only"], "model": True}
+                if software == "codex" else {}}})()
         self.adapters = patch("host_adapters.get_adapter", side_effect=adapter)
         self.adapters.start()
 
@@ -84,13 +85,15 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
         self.prompts.append((target["conversation_id"], json.loads(text)["message"]))
         return self.native_result
 
-    async def submit(self, sdk, target, *, create=None, message_id=None, body="first message"):
+    async def submit(self, sdk, target, *, create=None, message_id=None, body="first message", options=None):
         message = new_text_message(body, role=Role.ROLE_USER)
         if message_id is not None:
             message.message_id = message_id
         metadata = {"collaboration_mode": "message", "collaboration_target": target}
         if create is not None:
             metadata["collaboration_create"] = create
+        if options is not None:
+            metadata["collaboration_create_options"] = options
         message.metadata.update(metadata)
         events = [event async for event in sdk.send_message(SendMessageRequest(message=message))]
         tasks = [event.task for event in events if event.HasField("task")]
@@ -98,6 +101,29 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
 
     def target(self, software="workbuddy", device="pc"):
         return fixtures.ref(device, software, str(uuid.uuid4()))
+
+    async def test_options_are_bound_to_the_original_one_use_permit(self):
+        source, target = fixtures.ref(conversation="option-owner"), self.target("codex")
+        self.codex_created_id = str(uuid.uuid4())
+        expected = {"workspace": "既有项目", "permission": "read-only", "model": "native-test-model"}
+        async with self.sdk(source) as (sdk, _):
+            message_id, task = await self.submit(sdk, target, create=True, options=expected)
+            await self.terminal(sdk, task.id)
+            self.assertEqual(self.permissions[0]["create_options"], expected)
+            await self.submit(sdk, target, create=True, options=dict(reversed(list(expected.items()))),
+                              message_id=message_id)
+            with self.assertRaises(Exception):
+                await self.submit(sdk, target, create=True, options={**expected, "model": "different-model"},
+                                  message_id=message_id)
+        self.assertEqual(self.attempts, ["create_chat"])
+
+    async def test_ordinary_send_and_unsupported_creation_reject_new_options_before_dispatch(self):
+        source, target = fixtures.ref(conversation="option-owner"), self.target()
+        async with self.sdk(source) as (sdk, _):
+            for creating in (None, True):
+                with self.assertRaises(Exception):
+                    await self.submit(sdk, target, create=creating, options={"model": "native-test-model"})
+        self.assertEqual(self.attempts, [])
 
     def reserve(self, operation="deliver"):
         source, target = fixtures.ref(conversation="source"), self.target()
@@ -275,6 +301,35 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(permission["operation"], "create_chat")
         self.assertEqual(permission["create_marker"], row["create_marker"])
 
+    async def test_minis_creation_ack_upgrades_only_its_own_schedule_to_a_real_address(self):
+        source, target = fixtures.ref(conversation="source"), self.target("minis", "phone")
+        queue = DeviceQueue(self.mailbox)
+        queue.next("phone", native_chat_protocol=2, message_capable=True)
+        task_id, message_id = str(uuid.uuid4()), str(uuid.uuid4())
+        options = {"workspace": "既有分组"}
+        body = {"message": "first message", "source": "codex", "source_conversation": to_address(source)}
+        digest = request_hash({**target, "create_chat": True, "create_options": options}, body["message"])
+        row, _ = self.mailbox.claim_message(task_id, to_address(target), target["conversation_id"], owner_of(source),
+                                            message_id, "native-fixture", source, target, digest,
+                                            operation="create_chat", create_options=options)
+        queue.enqueue("phone", to_address(target), target["conversation_id"], body, task_id, row["address"], 60)
+        self.assertEqual(queue.next("phone", native_chat_protocol=2, message_capable=True)["create_options"], options)
+        auth = queue.authorize("phone", task_id, "native-fixture", self.app.app.state.bridge.decision)
+        self.assertEqual(auth["create_options"], options)
+        queued = {"state": "queued", "stage": "minis_scheduler", "native_id": "native-schedule"}
+        final = {"state": "accepted", "stage": "native_host", "native_id": "native-schedule",
+                 "created_conversation_id": "actual-minis-chat"}
+        sender = PendingResults(self.root)
+        sender.prepare_message(source, {**target, "alias": to_address(target), "create_chat": True}, message_id, body["message"])
+        sender.record_receipt(message_id, queue.ack("phone", task_id, "accepted", "native-schedule", queued))
+        self.assertEqual(sender.receipt_status(message_id), {"state": "queued", "message_id": message_id})
+        with self.assertRaises(BridgeError):
+            queue.ack("phone", task_id, "accepted", "other-schedule", {**final, "native_id": "other-schedule"})
+        sender.record_receipt(message_id, queue.ack("phone", task_id, "accepted", "native-schedule", final))
+        self.assertEqual(sender.receipt_status(message_id), {"state": "accepted", "stage": "native_host",
+                         "to": "chat://phone/minis/actual-minis-chat"})
+        self.assertEqual(queue.ack("phone", task_id, "accepted", "native-schedule", queued)["state"], "accepted")
+
     async def test_receiver_minis_create_never_degrades_to_ordinary_send(self):
         source, target = fixtures.ref(conversation="source"), self.target("minis", "phone")
         local = {"platform": "minis", "device_id": "phone", "network": {
@@ -285,9 +340,41 @@ class NativeCreateGateway(unittest.IsolatedAsyncioTestCase):
                     "peer": to_address(target), "conversation_id": target["conversation_id"],
                     "source_ref": chat_ref(source), "target_ref": chat_ref(target), "expires_at": receiver.clock() + 60,
                     "message": {"message": "first message", "source": "codex", "source_conversation": to_address(source)}}
-        self.assertEqual(receiver.process(delivery)["state"], "not_sent")
+        with patch("host_adapters.get_adapter", return_value=Mock(create_via_receiver=None)):
+            self.assertEqual(receiver.process(delivery)["state"], "not_sent")
         callback.assert_not_called()
         self.assertTrue(all(not request.full_url.endswith("/authorize") for request, _ in opener.requests))
+
+    async def test_minis_receiver_restart_resolves_saved_task_without_recreating(self):
+        source, target = fixtures.ref(conversation="source"), self.target("minis", "phone")
+        local = {"platform": "minis", "device_id": "phone", "network": {
+            "base_url": "https://central.example.test", "token": "synthetic-device-token", "native_chat_protocol": 2}}
+        options = {"workspace": "既有分组", "model": "minis-model-id"}
+        permission = {"allowed": True, "source_ref": chat_ref(source), "target_ref": chat_ref(target),
+                      "operation": "create_chat", "create_marker": "a" * 32, "create_options": options}
+        opener = FakeOpener([permission, {"state": "accepted"}, {"state": "accepted"}])
+        receiver = Receiver(self.root, local, [], opener=opener)
+        delivery_id = str(uuid.uuid4())
+        delivery = {"state": "delivery", "mode": "message", "operation": "create_chat", "delivery_id": delivery_id,
+                    "peer": to_address(target), "conversation_id": target["conversation_id"],
+                    "source_ref": chat_ref(source), "target_ref": chat_ref(target), "expires_at": receiver.clock() + 60,
+                    "message": {"message": "first message", "source": "codex", "source_conversation": to_address(source)},
+                    "create_options": options}
+        queued = {"state": "queued", "stage": "minis_scheduler", "native_id": "native-schedule"}
+        final = {"state": "accepted", "stage": "native_host", "native_id": "native-schedule",
+                 "created_conversation_id": "actual-minis-chat"}
+        from host_adapters import NativeAdapter
+        with patch("host_adapters.get_adapter", return_value=NativeAdapter(local, "minis", root=self.root)), \
+             patch("minis.create_chat", return_value={"receipt": queued, "scheduled_task_id": "native-schedule"}) as create, \
+             patch("minis.finish_create", return_value=final) as resume, \
+             patch("minis.cleanup_task", return_value={"state": "removed"}):
+            self.assertEqual(receiver.process(delivery)["receipt"], queued)
+            restarted = Receiver(self.root, local, [], opener=opener)
+            restarted.maintenance(force=True)
+            self.assertEqual(restarted.process(delivery)["receipt"], final)
+        self.assertEqual(create.call_count, 1)
+        resume.assert_called_once_with("native-schedule", delivery_id, options, root=self.root)
+        self.assertEqual(json.loads(opener.requests[-1][0].data)["receipt"], final)
 
     async def test_receiver_rejects_operation_changed_in_final_authorization(self):
         source, target = fixtures.ref(conversation="source"), self.target("minis", "phone")

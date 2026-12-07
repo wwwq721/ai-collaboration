@@ -10,8 +10,11 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 import copy
+import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -75,6 +78,16 @@ class CodexDesktopContext:
             return None
 
 
+def _desktop_pipe_missing(pipe):
+    if os.name != "nt" or not DESKTOP_PIPE.fullmatch(pipe):
+        return False
+    wait_for_pipe = ctypes.WinDLL("kernel32", use_last_error=True).WaitNamedPipeW
+    wait_for_pipe.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
+    wait_for_pipe.restype = wintypes.BOOL
+    # ERROR_FILE_NOT_FOUND proves the endpoint is gone. A busy pipe can still be valid.
+    return not wait_for_pipe(pipe, 1) and ctypes.get_last_error() == 2
+
+
 class CodexAppServer:
     """One local stdio client, owned by the collaboration background process."""
 
@@ -83,15 +96,48 @@ class CodexAppServer:
         self.pending = {}
         self.sequence = 0
         self.launch = asyncio.Lock()
-        self.desktop_context = None
+        self.recovery_lock = asyncio.Lock()
+        self.recovery_after = 0
+        self._desktop_context = None
+
+    @property
+    def desktop_context(self):
+        if self._desktop_context is not None and _desktop_pipe_missing(self._desktop_context.pipe):
+            self._desktop_context = None
+        return self._desktop_context
 
     async def attach_desktop(self, context):
         if context == self.desktop_context:
             return True
         if not await asyncio.to_thread(verify_desktop_connection, context):
             return False
-        self.desktop_context = context
+        self._desktop_context = context
         return True
+
+    async def recover_desktop(self, root, executable):
+        if os.name != "nt":
+            return False
+        async with self.recovery_lock:
+            if self.desktop_context is not None:
+                return True
+            if time.monotonic() < self.recovery_after:
+                return False
+            from codex_recovery import recover
+
+            log = logging.getLogger("ai_collaboration")
+            log.info("Codex desktop registration started", extra={"event": "codex_registration_started"})
+            try:
+                context = await asyncio.wait_for(recover(root, executable), 48)
+            except (OSError, RuntimeError, ValueError, TimeoutError, subprocess.SubprocessError):
+                context = None
+            finally:
+                self.recovery_after = time.monotonic() + 30
+            if self.desktop_context is None:
+                self._desktop_context = context
+            ready = self.desktop_context is not None
+            event = "codex_registration_ready" if ready else "codex_registration_unavailable"
+            log.info("Codex desktop registration finished", extra={"event": event})
+            return ready
 
     async def ready(self, executable):
         async with self.launch:
@@ -267,22 +313,56 @@ class CodexAppTools:
                     return data
         raise RuntimeError("Codex 桌面工具回执无效")
 
-    def chat_state(self, thread_id):
+    def _local_thread(self, thread_id):
         result = self._tool("read_thread", {
             "threadId": thread_id, "hostId": "local", "includeTurns": False,
         })
         thread = result.get("thread")
         if not isinstance(thread, dict) or thread.get("id") != thread_id or thread.get("hostId") != "local":
             return None
-        state = thread.get("status")
+        return thread
+
+    def chat_state(self, thread_id):
+        thread = self._local_thread(thread_id)
+        state = thread.get("status") if thread else None
         return state.get("type") if isinstance(state, dict) else None
 
-    def deliver(self, thread_id, payload):
+    def deliver(self, thread_id, payload, *, model=None):
         result = self._tool("send_message_to_thread", {
             "threadId": thread_id, "hostId": "local", "prompt": payload,
+            **({"model": model} if model is not None else {}),
         })
         if result.get("threadId") != thread_id:
             raise RuntimeError("Codex 桌面工具回执未匹配原聊天")
+        if model is not None and (self._local_thread(thread_id) or {}).get("model") != model:
+            raise RuntimeError("Codex 桌面未确认指定模型")
+
+    def local_project(self, selector):
+        projects = self._tool("list_projects", {}).get("projects")
+        if not isinstance(projects, list):
+            raise RuntimeError("Codex 未返回桌面项目目录")
+        matches = [project for project in projects if isinstance(project, dict)
+                   and project.get("projectKind") == "local" and project.get("hostId") == "local"
+                   and selector in (project.get("projectId"), project.get("label"))]
+        if len(matches) != 1:
+            raise RuntimeError("Codex 桌面项目不存在或名称重复")
+        project = matches[0]
+        path = project.get("path")
+        if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_dir():
+            raise RuntimeError("Codex 桌面项目未提供可以核验的本机目录")
+        return project["projectId"], str(Path(path).resolve(strict=True))
+
+    def place_in_project(self, thread_id, project_id):
+        result = self._tool("move_thread_to_project", {
+            "threadId": thread_id, "projectId": project_id, "hostId": "local",
+        })
+        if result.get("threadId") == thread_id and result.get("projectId") == project_id:
+            return True
+        # Check the actual sidebar membership when the move reply is minimal.
+        listing = self._tool("list_threads", {"limit": 30})
+        return any(item.get("id") == thread_id and item.get("projectId") == project_id
+                   for key in ("threads", "pinnedThreads")
+                   for item in listing.get(key, []) if isinstance(item, dict))
 
     def close(self):
         try:
@@ -307,7 +387,7 @@ def open_app_tools(context=None):
         real_caller = str(uuid.UUID(caller)) == caller
     except ValueError:
         real_caller = False
-    if os.name != "nt" or not real_caller or not pipe:
+    if os.name != "nt" or not real_caller or not pipe or _desktop_pipe_missing(pipe):
         yield None
         return
     try:

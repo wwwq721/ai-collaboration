@@ -140,9 +140,12 @@ const lifecycle = entry => fs.appendFileSync(LIFECYCLE,JSON.stringify(entry)+'\\
 const log = console.log.bind(console);
 console.log = line => { lifecycle({type:JSON.parse(line).event}); log(line); };
 process.on('exit',code=>lifecycle({type:'exit',code}));
-let created, admission, wireText;
+let created, admission, wireText, chosenModel;
 const sdk = {request:async(channel,cmd)=>{
   fs.appendFileSync(RECORD,JSON.stringify(cmd)+'\\n');
+  if(cmd.type==='wb:models:list') {
+    return {payload:{success:true,result:{items:[{id:'fictional-model',available:true}]}}};
+  }
   if(cmd.type==='wb:conversations:create') {
     created=cmd.args[0];
     if(OUTCOME==='lost_create') throw new Error('fictional lost create reply');
@@ -153,7 +156,18 @@ const sdk = {request:async(channel,cmd)=>{
       tags:OUTCOME==='wrong_marker'?{ai_collaboration_create:'wrong'}:created.tags};
     return {payload:{success:true,result:{info}}};
   }
-  if(cmd.type==='wb:conversations:get') return {payload:{success:true,result:undefined}};
+  if(cmd.type==='wb:conversations:configSetModel') {
+    if(OUTCOME==='model_rejected') return {payload:{success:true,result:{errorCode:'MODEL_REJECTED'}}};
+    chosenModel=cmd.args[1];
+    return {payload:{success:true}};
+  }
+  if(cmd.type==='wb:conversations:get') {
+    const info=chosenModel ? {id:created.conversationId,state:'idle',transport:'local',tags:created.tags} : undefined;
+    if(info && OUTCOME!=='model_not_exposed') {
+      info.desiredConfig={model:OUTCOME==='model_changed'?'unrequested-default':chosenModel};
+    }
+    return {payload:{success:true,result:info ? {info} : undefined}};
+  }
   if(cmd.type==='wb:conversations:sendPrompt') {
     admission=cmd.args[2]._meta?.['codebuddy.ai/conversationRequestId'];
     wireText=cmd.args[1][0].text;
@@ -221,6 +235,34 @@ const lib_exports = {handshake:async()=>({sdk})};
                 self.assertEqual([entry["type"] for entry in events], types)
                 self.assertEqual(len(self.received), 1)
                 self.assert_closed_before_output("error", 1)
+
+    def test_confirms_authorized_model_before_the_first_prompt_with_optional_readback(self):
+        self.permission["create_options"] = {"model": "fictional-model"}
+        self.input["create_options"] = {"model": "unapproved-override"}
+        for outcome in ("direct", "model_not_exposed"):
+            with self.subTest(outcome=outcome):
+                if self.record.exists():
+                    self.record.unlink()
+                event, events = self.run_native(outcome=outcome)
+                self.assertEqual(event["result"]["receipt"]["state"], "accepted")
+                self.assertEqual([entry["type"] for entry in events[:6]], [
+                    "consume", "wb:models:list", "wb:conversations:create", "wb:conversations:configSetModel",
+                    "wb:conversations:get", "wb:conversations:sendPrompt",
+                ])
+                self.assertEqual(sum(entry["type"] == "wb:conversations:sendPrompt" for entry in events), 1)
+                self.assertEqual(events[3]["args"], [TARGET_ID, "fictional-model"])
+
+    def test_wrong_or_unavailable_model_never_sends_the_first_prompt(self):
+        for model, outcome, state in (("unknown-model", "queued", "not_sent"),
+                                      ("fictional-model", "model_changed", "uncertain"),
+                                      ("fictional-model", "model_rejected", "uncertain")):
+            with self.subTest(model=model):
+                if self.record.exists():
+                    self.record.unlink()
+                self.permission["create_options"] = {"model": model}
+                event, events = self.run_native(outcome=outcome)
+                self.assertEqual(event["state"], state)
+                self.assertNotIn("wb:conversations:sendPrompt", [entry["type"] for entry in events])
 
     def test_close_failure_after_first_prompt_stays_uncertain_and_never_retries(self):
         event, events = self.run_native(close_mode="reject")
