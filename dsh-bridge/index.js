@@ -101,7 +101,15 @@ function sendThroughPackage(root, sessionId, request) {
       child = spawn(python, argv, {
         cwd: root,
         windowsHide: true,
-        env: { ...process.env, DSH_SESSION_ID: sessionId ?? '' },
+        env: {
+          ...process.env,
+          DSH_SESSION_ID: sessionId ?? '',
+          // The host knows the registered spelling of the calling chat; the
+          // package otherwise trusts the environment's convention.
+          ...(request.registeredSession === undefined
+            ? { A2A_SOURCE_CONVERSATION: '' }
+            : { A2A_SOURCE_CONVERSATION: request.registeredSession }),
+        },
       })
     } catch (error) {
       resolve({ state: 'not_sent', error: '无法启动协作包进程：' + (error?.code ?? 'error') })
@@ -141,7 +149,11 @@ function sendThroughPackage(root, sessionId, request) {
       resolve({ state: 'not_sent', error: detail ?? ('send.py 退出码 ' + code) })
     })
     child.stdin.on('error', () => {})
-    child.stdin.end(JSON.stringify({ to: request.to, text: request.text }))
+    const payload = { to: request.to, text: request.text }
+    if (typeof request.sourceConversation === 'string' && request.sourceConversation !== '') {
+      payload.source_conversation = request.sourceConversation
+    }
+    child.stdin.end(JSON.stringify(payload))
   })
 }
 
@@ -211,7 +223,7 @@ async function loopbackSend(endpoint, payload) {
   return { state: 'uncertain' }
 }
 
-function registerSendTool(ctx, root, config) {
+function registerSendTool(ctx, root, config, knownSessionsFor) {
   if (root === null) {
     console.warn('[ai-collaboration-bridge] package root unknown; send tool not registered')
     return
@@ -262,17 +274,36 @@ function registerSendTool(ctx, root, config) {
         waitIdle = args.waitIdle
       }
       const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
-      if (waitIdle === 0 && sessionId !== undefined) {
+      // The host knows the registered spelling of a chat; the environment only
+      // carries a convention. Resolve it against the directory snapshot.
+      const known = knownSessionsFor === undefined ? async () => null : knownSessionsFor()
+      const usableId = sessionId === undefined ? undefined : (await known(sessionId)) ?? undefined
+      /**
+       * Address the receiver can reply to. A name this host knows is handed out
+       * exactly as registered ("session-..." or bare); an environment name that
+       * matches no registration is not an address, so the letter says so.
+       */
+      const senderHeader = async (sessionId) => {
+        if (typeof sessionId !== 'string' || sessionId === '') {
+          return '来源　dsh（发件会话没有提供身份，不回信也可以）'
+        }
+        const registered = await known(sessionId)
+        if (typeof registered === 'string') return '来源　dsh\n来源对话　' + registered
+        return '来源　dsh（发件会话只提供了环境里的名字，未确认是原聊天，不回信也可以）'
+      }
+      if (waitIdle === 0 && usableId !== undefined) {
         const identity = localIdentity(root)
         const targetSession = localTarget(to, identity)
         const endpoint = targetSession === null ? null : bridgeEndpoint(config)
         if (endpoint !== null) {
           const messageId = randomUUID()
           const from = 'chat://' + identity.deviceId + '/dsh/' + sessionId
-          const letter = '来源　dsh\n来源对话　' + from + '\n\n' + text
+          const header = await senderHeader(sessionId)
+          const letter = header + '\n\n' + text
           const data = await loopbackSend(endpoint, {
             messageId,
             sessionId: targetSession,
+            ...(usableId === undefined ? {} : { registeredSession: usableId }),
             text: letter,
             mode: 'queue',
           })
@@ -295,7 +326,14 @@ function registerSendTool(ctx, root, config) {
       // Only forward a wait the caller actually asked for. Passing a default 0
       // would turn every send into an explicit queue request, which peers that
       // predate that wire choice reject instead of treating as "do not wait".
-      const result = await sendThroughPackage(root, sessionId, { to, text, waitIdle: args?.waitIdle })
+      const header = await senderHeader(sessionId)
+      const named = header.split('\n').find(line => line.startsWith('来源对话　'))
+      const envelope = named === undefined ? '' : named.slice('来源对话　'.length)
+      const result = await sendThroughPackage(root, usableId, {
+        to, text: header + '\n\n' + text, waitIdle: args?.waitIdle,
+        ...(usableId === undefined ? {} : { registeredSession: usableId }),
+        ...(envelope === '' ? {} : { sourceConversation: envelope }),
+      })
       if (result && result.state === 'not_sent' && !centerRunning(root)) {
         return {
           ...result,
@@ -465,6 +503,53 @@ function isOrdinaryRoot(summary) {
   return summary?.origin !== 'subagent'
 }
 
+const SESSION_ID = /^[A-Za-z0-9._:-]{1,200}$/
+
+/** One chat, named either bare or with its "session-" prefix. */
+function twins(first, second) {
+  const bare = (value) => (typeof value === 'string' ? value.replace(/^session-/, '') : value)
+  return typeof first === 'string' && typeof second === 'string' && bare(first) === bare(second)
+}
+
+/**
+ * Which registration a name refers to, for messages that carry no sender at
+ * all. These two routes (`/collab/dsh/v1/...`) are decided from the request
+ * itself, so with no sender the newest snapshot this plugin kept is what is
+ * left. Returns the registered spelling, or null when nothing matches.
+ */
+function knownSessions(stateFile) {
+  return async (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return null
+    try {
+      const state = JSON.parse(await fs.promises.readFile(stateFile, 'utf8'))
+      const bare = sessionId.replace(/^session-/, '')
+      const candidates = [sessionId, bare, 'session-' + bare]
+      if (Array.isArray(state?.sessions)) {
+        const hit = state.sessions.find(item => candidates.includes(item?.sessionId))
+        if (hit !== undefined) return hit.sessionId
+      }
+      return null
+    } catch {
+      // No readable snapshot: treat the name as unconfirmed rather than guess.
+      return null
+    }
+  }
+}
+
+/** Keep a small snapshot of the directory so the send tool can check a name. */
+function writeSnapshot(file, snapshot) {
+  return async () => {
+    const temporary = `${file}.${process.pid}.tmp`
+    try {
+      await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
+      await fs.promises.writeFile(temporary, JSON.stringify(snapshot()), { mode: 0o600 })
+      await fs.promises.rename(temporary, file)
+    } catch (error) {
+      console.warn('[ai-collaboration-bridge] session snapshot unavailable:', error?.code ?? 'error')
+    }
+  }
+}
+
 function errorStatus(error) {
   const code = typeof error?.code === 'string' ? error.code : ''
   if (code === 'session/not-found') return 404
@@ -477,7 +562,9 @@ export function apply(ctx, rawConfig) {
   const config = defaults(rawConfig)
   const root = packageRoot()
   registerSkill(ctx, root)
-  registerSendTool(ctx, root, config)
+  const sessionsFile = path.join(path.dirname(config.stateFile), 'dsh-sessions.json')
+  const newest = { state: undefined, sessions: [] }
+  registerSendTool(ctx, root, config, () => knownSessions(sessionsFile))
   let token
   try {
     token = loadToken(config.tokenFile)
@@ -549,6 +636,8 @@ export function apply(ctx, rawConfig) {
       if (query !== '' && query.length > 200) return fail(res, 400, 'invalid-query')
       const result = await sessions.list({}, AbortSignal.timeout(15000))
       const items = Array.isArray(result?.items) ? result.items : []
+      newest.sessions = items.map(item => ({ sessionId: item?.sessionId, title: titleOf(item) }))
+      await refreshSnapshot()
       const chats = items
         .filter(isOrdinaryRoot)
         .map(chatOf)
@@ -591,6 +680,8 @@ export function apply(ctx, rawConfig) {
       }, AbortSignal.timeout(30000))
       const sessionId = created?.sessionId
       if (typeof sessionId !== 'string' || sessionId === '') return fail(res, 500, 'create-failed')
+      newest.sessions = [...newest.sessions, { sessionId, title: '' }]
+      await refreshSnapshot()
       if (text === undefined) {
         writeJson(res, 200, { ok: true, sessionId, state: 'created', nativeId: null })
         return
@@ -647,10 +738,14 @@ export function apply(ctx, rawConfig) {
       const sessionId = body.sessionId
       const text = body.text
       const mode = body.mode === 'steer' ? 'steer' : 'queue'
+      const registered = body.registeredSession
       if (typeof messageId !== 'string' || !/^[A-Za-z0-9._:-]{1,200}$/.test(messageId)) {
         return fail(res, 400, 'invalid-message-id')
       }
       if (typeof sessionId !== 'string' || sessionId === '' || sessionId.length > 200) {
+        return fail(res, 400, 'invalid-session-id')
+      }
+      if (registered !== undefined && (typeof registered !== 'string' || !SESSION_ID.test(registered))) {
         return fail(res, 400, 'invalid-session-id')
       }
       if (typeof text !== 'string' || text.trim() === '' || Buffer.byteLength(text) > MAX_BODY) {
@@ -658,14 +753,20 @@ export function apply(ctx, rawConfig) {
       }
       const listed = await sessions.list({}, AbortSignal.timeout(15000))
       const items = Array.isArray(listed?.items) ? listed.items : []
+      // A session created through the host service can record its own bare id,
+      // while the same chat keeps a prefixed name in the desktop directory. Both
+      // spellings of one chat are the same target.
       const summary = items.find(item => item.sessionId === sessionId)
+        ?? items.find(item => item.sessionId === registered)
+        ?? items.find(item => twins(item.sessionId, sessionId))
       if (summary === undefined) return fail(res, 404, 'session-not-found')
       if (!isOrdinaryRoot(summary)) return fail(res, 409, 'subagent-session')
-      const before = await sessions.state({ sessionId }, AbortSignal.timeout(15000))
+      const target = summary.sessionId
+      const before = await sessions.state({ sessionId: target }, AbortSignal.timeout(15000))
       const running = before?.running === true
       await sessions.prompt({
         requestId: messageId,
-        sessionId,
+        sessionId: target,
         mode,
         content: [{ type: 'text', text }],
         ...(config.clientTimeZone === undefined ? {} : { clientTimeZone: config.clientTimeZone }),
@@ -684,6 +785,23 @@ export function apply(ctx, rawConfig) {
       webServer.register({ kind: 'prefix', path: '/collab/dsh/v1/sessions', handler: oneSession }),
       webServer.register({ kind: 'exact', path: '/collab/dsh/v1/messages', handler: postMessage }),
     ]
+    // The routes can tell who is calling; the tool cannot. Leave a fresh
+    // directory snapshot behind so a letter sent with no sender is still
+    // checked against names this host really knows.
+    const refreshSnapshot = writeSnapshot(sessionsFile, () => ({
+      written_at: new Date().toISOString(),
+      sessions: newest.sessions,
+    }))
+    // Nothing has been listed yet; start from one listing so the snapshot is real.
+    Promise.resolve(sessions.list({}, AbortSignal.timeout(15000)))
+      .then((listed) => {
+        const items = Array.isArray(listed?.items) ? listed.items : []
+        newest.sessions = items.map(item => ({ sessionId: item?.sessionId, title: titleOf(item) }))
+        return refreshSnapshot()
+      })
+      .catch((error) => {
+        console.warn('[ai-collaboration-bridge] initial session snapshot failed:', error?.code ?? 'error')
+      })
     return () => {
       for (const dispose of disposers.reverse()) dispose()
     }

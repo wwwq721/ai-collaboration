@@ -60,7 +60,8 @@ class HostRegistryTests(unittest.TestCase):
             self.assertIn(software, registry.NATIVE_SOFTWARE)
             self.assertEqual(registry.current_sources({key: "fictional-chat"}), [(software, "fictional-chat")])
             registry.register_adapter(software, None, [key])
-        self.assertEqual(registry.identity_keys(), frozenset(expected.values()) | {"DSH_SESSION_ID"})
+        self.assertEqual(registry.identity_keys(),
+                         frozenset(expected.values()) | {"DSH_SESSION_ID", "A2A_SOURCE_CONVERSATION"})
 
     def test_new_adapter_updates_the_shared_set_keys_and_factory_together(self):
         shared = registry.NATIVE_SOFTWARE

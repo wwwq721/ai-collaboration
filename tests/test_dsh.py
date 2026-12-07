@@ -31,7 +31,7 @@ class FakeTransport:
         if self.fail is not None:
             raise self.fail
         info = {"sessionId": session_id, "exists": True, "title": "甲", "origin": None,
-                "running": self.running}
+                "running": self.running, "queue": 0}
         if session_id not in {item["sessionId"] for item in self.sessions_data}:
             raise BridgeError("DSH 原聊天不存在或已归档，未发送")
         return info
@@ -141,7 +141,9 @@ class AdapterTests(unittest.TestCase):
             result = asyncio.run(self.adapter.create_chat("temporary-ref", "hello", "creation-message",
                                                           permit=permit))
         self.assertEqual(result["receipt"], {"state": "uncertain", "stage": "relay",
-                                             "created_conversation_id": assigned})
+                                             "created_conversation_id": assigned,
+                                             "new_chat": {"started": "idle",
+                                                          "note": "已建成并收到首信，但还没有开始处理；请在桌面打开这条会话或给它发一条消息触发"}})
 
     def test_model_route_is_taken_from_its_native_option_and_must_be_restored(self):
         from uuid import uuid4
@@ -301,12 +303,41 @@ class AdapterTests(unittest.TestCase):
                 permit={"ticket": "opaque", "operation": "create_chat"}))
         self.assertEqual(consume.call_args.args[-1], "create_chat")
         self.assertNotIn("session_id", transport.created[0])
-        self.assertEqual(receipt["receipt"], {
-            "state": "accepted", "stage": "native_host", "native_id": "msg-create",
-            "created_conversation_id": "session-11111111-2222-3333-4444-555555555555"})
+        self.assertEqual(receipt["receipt"]["state"], "accepted")
+        self.assertEqual(receipt["receipt"]["stage"], "native_host")
+        self.assertEqual(receipt["receipt"]["native_id"], "msg-create")
+        self.assertEqual(receipt["receipt"]["created_conversation_id"],
+                         "session-11111111-2222-3333-4444-555555555555")
+        # Creation must not probe or wait on an address that does not exist yet.
+        self.assertEqual(transport.sent, [])
+        # The host reported the first letter queued, so the new chat has not run yet.
+        # A session that is missing from the directory cannot confirm where it ran.
+        self.assertEqual(receipt["receipt"]["new_chat"], {})
         self.assertEqual(transport.created[0]["text"], "来源　codex\n来源对话　chat://pc/codex/abc\n\n首信")
         # Creation must not probe or wait on an address that does not exist yet.
         self.assertEqual(transport.sent, [])
+
+    def test_create_receipt_says_where_the_new_chat_landed_and_whether_it_started(self):
+        transport = self.use(FakeTransport([{"sessionId": "session-11111111-2222-3333-4444-555555555555",
+                                             "title": "", "cwd": str(self.root.resolve())}]))
+        transport.session = lambda session_id: {"sessionId": session_id, "exists": True, "origin": None,
+                                                "running": False, "queue": 1,
+                                                "cwd": str(self.root.resolve())}
+        transport.create = lambda message_id, text, source, cwd=None, agent_preset=None: {
+            "sessionId": "session-11111111-2222-3333-4444-555555555555",
+            "state": "queued", "nativeId": message_id}
+        self.local["dsh_workspaces"] = {"研究": str(self.root)}
+        permit = {"operation": "create_chat", "ticket": "fixture-ticket"}
+        authorized = {"action": "task", "task_id": "creation-message",
+                      "create_options": {"workspace": "研究"}}
+        with mock.patch.object(self.adapter, "_cli", return_value=None), \
+             mock.patch("delivery_ticket.consume_local", return_value=authorized):
+            result = asyncio.run(self.adapter.create_chat("temporary-ref", "hello", "creation-message",
+                                                          permit=permit))
+        summary = result["receipt"]["new_chat"]
+        self.assertEqual(summary["started"], "queued")
+        self.assertEqual(summary["cwd"], str(self.root.resolve()))
+        self.assertIn("还没有开始处理", summary["note"])
 
     def test_create_receipt_accepts_a_dsh_prefixed_session_id(self):
         from message_delivery import normalize_receipt

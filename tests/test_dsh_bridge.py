@@ -1,0 +1,47 @@
+"""Static checks on the DSH bridge plugin.
+
+The plugin runs inside the DSH Host, which these tests cannot start, so the
+values it writes into letters and the shapes it accepts are checked by reading
+the source. Behaviour that the package can observe lives in test_dsh.py.
+"""
+import json
+import re
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+BRIDGE = ROOT / "dsh-bridge"
+
+
+class BridgeSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.source = (BRIDGE / "index.js").read_text(encoding="utf-8")
+
+    def test_version_matches_the_manifest(self):
+        manifest = json.loads((BRIDGE / "package.json").read_text(encoding="utf-8"))
+        constant = re.search(r"const VERSION = '([^']+)'", self.source).group(1)
+        self.assertEqual("2026.12.9-dsh-bridge", constant)
+        self.assertIn("2026.12.9-dsh-bridge", manifest["version"])
+
+    def test_one_chat_may_be_named_bare_or_prefixed(self):
+        # The desktop ledger registers both spellings, and a delivery must reach
+        # the same chat whichever one the caller used.
+        self.assertIn("function twins(", self.source)
+        self.assertIn("twins(item.sessionId, sessionId)", self.source)
+        self.assertIn("body.registeredSession", self.source)
+
+    def test_sender_address_is_stated_only_when_the_host_knows_it(self):
+        # A name that matches no registration would be a dead reply address.
+        self.assertIn("function knownSessions(", self.source)
+        self.assertIn("来源　dsh\\n来源对话　", self.source)
+        self.assertIn("未确认是原聊天，不回信也可以", self.source)
+        self.assertIn("dsh-sessions.json", self.source)
+
+    def test_skill_does_not_send_people_to_widen_permissions(self):
+        skill = (BRIDGE / "skill" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("不要为了发信去改会话权限", skill)
+        self.assertIn("a2a_send", skill)
+
+
+if __name__ == "__main__":
+    unittest.main()

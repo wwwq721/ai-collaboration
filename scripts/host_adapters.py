@@ -23,7 +23,9 @@ from workbuddy import BridgeError
 
 
 # Trusted package code, not request data: one registration for the DSH adapter.
-register_adapter("dsh", dsh.DSHAdapter, ("DSH_SESSION_ID",))
+# The second key is optional: a host that already knows which chat is calling
+# states it outright, which spares guessing the registered spelling of the id.
+register_adapter("dsh", dsh.DSHAdapter, ("DSH_SESSION_ID", "A2A_SOURCE_CONVERSATION"))
 
 
 ROOT = Path(__file__).resolve().parent.parent

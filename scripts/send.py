@@ -260,6 +260,18 @@ def sender_at(local, peers, environ=os.environ, explicit=None, strict=False, roo
         ("codex", environ.get("CODEX_THREAD_ID")),
         ("dsh", environ.get("DSH_SESSION_ID")),
     )
+    # A host that already knows its own chat may name it outright. DSH is the
+    # one that needs this: it registers some chats under a bare id and others
+    # under a session- prefixed one, and the environment carries only the
+    # documented convention, not the registered spelling.
+    stated = environ.get("A2A_SOURCE_CONVERSATION")
+    if isinstance(stated, str) and stated and isinstance(environ.get("DSH_SESSION_ID"), str) \
+            and environ.get("DSH_SESSION_ID"):
+        contexts = tuple(("dsh", stated) if software == "dsh" else (software, chat)
+                         for software, chat in contexts)
+    # Both DSH fields describe the same calling chat, not a second sender.
+    contexts = tuple(item for item in contexts if item != ("dsh", environ.get("DSH_SESSION_ID"))
+                     or not (isinstance(stated, str) and stated))
     from delivery_ticket import managed
     if (managed(local) or message_enabled(local) or strict) and len({(software, chat) for software, chat in contexts if chat}) > 1:
         raise BridgeError("当前存在多个宿主原聊天来源，管理模式拒绝猜测身份")

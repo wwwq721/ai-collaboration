@@ -207,6 +207,11 @@ class DSHAdapter:
     def current_chat(self, environ=None):
         environ = os.environ if environ is None else environ
         session_id = environ.get("DSH_SESSION_ID")
+        # The stated name wins: the desktop registers some chats bare and some
+        # with a session- prefix, and only one spelling answers a lookup.
+        stated = environ.get("A2A_SOURCE_CONVERSATION")
+        if isinstance(stated, str) and stated.strip():
+            session_id = stated
         if not isinstance(session_id, str) or not session_id.strip():
             raise BridgeError("未识别到本次调用的 DSH 原聊天")
         self.verify_target(session_id.strip())
@@ -250,6 +255,48 @@ class DSHAdapter:
         if len(body.encode("utf8")) > MAX_BODY_BYTES:
             raise BridgeError("DSH 来信超过长度上限，未发送")
         return body
+
+    def _created_summary(self, chat_id, receipt):
+        """Say plainly where a brand-new chat landed and whether it started.
+
+        The host accepts the first letter before any model turn runs, so a
+        creation receipt alone would read like a working conversation. Carry the
+        directory and the start signal, plus what to do when it never starts.
+        """
+        try:
+            info = self._bridge().session(chat_id)
+        except BridgeError:
+            return {}
+        directory = info.get("cwd")
+        started = self._opened(chat_id)
+        summary = {}
+        if isinstance(directory, str) and directory:
+            summary["cwd"] = directory
+        if started is not None:
+            summary["started"] = started
+        if info.get("sessionId") not in {chat_id, "session-" + chat_id}:
+            summary["note"] = ("桌面登记的原聊天编号是 " + str(info.get("sessionId"))
+                               + "；用这个编号续聊，带 session- 前缀的旧地址会被当成不存在")
+        if started in {"idle", "queued"}:
+            summary["note"] = "已建成并收到首信，但还没有开始处理；请在桌面打开这条会话或给它发一条消息触发"
+        return summary
+
+    def _opened(self, chat_id):
+        """Did the new chat actually start a turn, rather than only store the letter?
+
+        A queued letter and a never-started chat look the same until something
+        runs, so a receipt that claims acceptance should not hide that diff.
+        """
+        try:
+            info = self._bridge().session(chat_id)
+        except BridgeError:
+            return None
+        running, queued = info.get("running"), info.get("queue")
+        if running is True:
+            return "running"
+        if running is False:
+            return "queued" if isinstance(queued, int) and queued > 0 else "idle"
+        return None
 
     async def deliver(self, chat_id, text, message_id, source="", wait_idle=300, permit=None):
         if (not isinstance(message_id, str) or not _MESSAGE_ID.fullmatch(message_id)):
@@ -339,10 +386,14 @@ class DSHAdapter:
             else:
                 receipt = {"state": state, "stage": "host_queue" if state == "queued" else "native_host",
                            "native_id": result.get("nativeId") or message_id}
+                opened = self._opened(result["sessionId"])
+                if opened is not None:
+                    receipt["chat_state"] = opened
             self._remember_path()
             if directory is not None:
                 receipt = self._verified_directory(result["sessionId"], directory, receipt)
-            return {"receipt": {**receipt, "created_conversation_id": result["sessionId"]}}
+            return {"receipt": {**receipt, "created_conversation_id": result["sessionId"],
+                                "new_chat": self._created_summary(result["sessionId"], receipt)}}
         if not executable:
             raise BridgeError("DSH ACP 命令行未就绪，未建聊天")
         model = options.get("model")
