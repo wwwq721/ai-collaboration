@@ -391,7 +391,7 @@ def main():
         return 0
     except Exception as error:
         state = failure_state(request, error)
-        if request.get("message_mode"):
+        if request.get("message_mode") and not request.get("debug"):
             from message_delivery import failure_text, message_summary
             if request.get("mode") == "status":
                 state = "uncertain"

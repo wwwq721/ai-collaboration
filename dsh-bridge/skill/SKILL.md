@@ -36,13 +36,17 @@ $pkg = '{{package_root}}'
 
 先复用本机已有的、能向目标原聊天送信并唤醒对方的入口；DSH 侧没有第二条原生入口，目标在别的软件或别的设备时用本包这套命令。使用时只填目标对话和正文；希望对方回信，就在正文里说明要什么。
 
+本机 DSH 会话优先调用 `a2a_send` 工具：它由插件在宿主进程里执行，不受会话命令行沙箱限制，参数是 `to`、`text`，可选 `waitIdle`（省略即排队）。工具不可用时再用命令：
+
 ~~~powershell
-& "$pkg\.a2a-env\Scripts\python.exe" -X utf8 -B "$pkg\scripts\send.py" "chat://ts-xxxx/codex/<会话编号>" "<正文>" --debug --wait-idle 60
+& "$pkg\.a2a-env\Scripts\python.exe" -X utf8 -B "$pkg\scripts\send.py" "chat://ts-xxxx/codex/<会话编号>" "<正文>" --debug --queue
 ~~~
 
-- `--wait-idle N`：默认先等目标原聊天空闲（本机配置没改时 300 秒），等不到就 `not_sent`。目标正在跑、不想等时传 `--wait-idle 0`；消息会进 DSH 宿主队列，但后台对“忙时投递”还会再核一次投递许可，回执可能仍写 `not_sent`。**回执 `not_sent` 不代表没到**：先看目标聊天，再决定要不要重发。
+- `--queue`：目标在跑也直接排进它的队列，不空等（推荐）。等价于 `--wait-idle 0`。
+- `--wait-idle N`：最多等目标空闲 N 秒（省略时按本机配置，默认 300 秒），等不到就 `not_sent`。
 - `--file <路径>`：把发件端的 UTF-8 文件当正文发过去，正文里就不用贴文件内容。
 - 命令打印一行 JSON：`{"state": "...", "message_id": "...", "stage": "..."}`。
+- 发之前确认协作包后台在跑：`a2a.ps1 -Mode Status` 应返回 `running`，否则 `a2a.ps1 -Mode Start`。
 
 ## 判读回执
 
@@ -63,7 +67,9 @@ $pkg = '{{package_root}}'
 - `本机后台无法查询 Tailscale 客户端`：当前进程读不到 Tailscale 的本地接口（受限沙箱会拦它的命名管道，`--list` 也会是同一句）。换到非受限环境或请用户代跑，别反复重试。
 - 只显示“发送失败”四个字：这层文案会盖掉原始原因，加 `--debug` 再跑一次。
 - `当前 Codex 收件入口只验证过本机`：跨设备 Codex 不在本包支持范围内，改发给对方的 DSH 或 WorkBuddy。
-- `等待 DSH 当前轮结束超时`：目标会话一直在跑；改用 `--wait-idle 0` 排队。
+- `等待 DSH 当前轮结束超时`：目标会话一直在跑；改用 `--queue`（或工具的 `waitIdle: 0`）。
+- 回执 `not_sent` 但对方说收到了：后台还在核对投递许可，别重发，先看对方聊天。
+- `协作包后台没有运行`：跑 `a2a.ps1 -Mode Start`，再用 `-Mode Status` 确认。
 
 ## 收到来信怎么回
 

@@ -753,15 +753,16 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
             result = a2a_transport.invoke(
                 root, local, target, "send", text, source=sender["conversation_id"], message_id=uid, origin=sender,
                 **({"delivery": delivery_mode} if delivery_mode is not None else {}),
-                **({"wait_idle": wait_idle} if wait_idle and (managed(local) or message_enabled(local)) else {}),
+                **({"wait_idle": wait_idle} if (wait_idle or request.get("queue")) and (managed(local) or message_enabled(local)) else {}),
                 **({"message_mode": True} if message_enabled(local) else {}),
+                **({"debug": True} if request.get("debug") else {}),
                 **({"sender_context": context_environ} if strict_context else {}),
             )
             if request.get("debug") and message_enabled(local):
                 return {**result, "message_id": uid}
             return result
         except BridgeError as error:
-            if message_enabled(local):
+            if message_enabled(local) and not request.get("debug"):
                 raise BridgeError(failure_text(alias, text, error.state), error.state) from error
             raise
     message = "【AI 来信，来自 " + sender["alias"] + "，回信给 " + sender["alias"] + "】\n" + text
@@ -828,6 +829,8 @@ def main():
     parser.add_argument("--as", dest="sender")
     parser.add_argument("--wait-idle", type=int, default=0)
     parser.add_argument("--delivery", choices=("insert", "wait"), help="选择向当前轮追加或等当前轮结束")
+    parser.add_argument("--queue", action="store_true",
+                        help="目标在跑时直接排进它的队列，不等当前轮结束")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
     request = {}
@@ -850,7 +853,7 @@ def main():
                 text = _read_body_file(args.file)
             mode = "list" if args.list else "check" if args.check else "status" if args.status else "send"
             request = {"mode": mode, "to": args.to, "text": text, "as": args.sender,
-                       "wait_idle": args.wait_idle, "debug": args.debug,
+                       "wait_idle": args.wait_idle, "debug": args.debug, "queue": args.queue,
                        **({"lookup_id": args.message_id} if args.message_id is not None else {}),
                        **({"delivery": args.delivery} if args.delivery is not None else {}),
                        **({"software": args.software} if args.software else {})}

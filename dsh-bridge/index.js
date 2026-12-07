@@ -7,6 +7,7 @@
  * source of truth for sessions, titles, queueing and idempotency.
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -48,20 +49,11 @@ function skillContent(root) {
 /**
  * Register the outbound half of the collaboration as a runtime skill, so every
  * DSH Agent sees how to address and send a message without the user restating
- * it. The bridge keeps working when the skills service is absent.
+ * it. The skills service mounts after this plugin on a cold start, so wait for
+ * it instead of reading it once; a missing service only costs the skill.
  */
-function registerSkill(ctx) {
-  let skills
-  try {
-    skills = typeof ctx.get === 'function' ? ctx.get('skills') : undefined
-  } catch {
-    skills = undefined
-  }
-  if (skills === undefined || typeof skills.register !== 'function') {
-    console.warn('[ai-collaboration-bridge] skills service unavailable; skill not registered')
-    return
-  }
-  const content = skillContent(packageRoot())
+function registerSkill(ctx, root) {
+  const content = skillContent(root)
   if (content === null) return
   const definition = {
     name: SKILL_NAME,
@@ -72,12 +64,172 @@ function registerSkill(ctx) {
     invocation: { modelInvocable: true, userInvocable: true },
     content,
   }
+  ctx.inject.call(ctx, ['skills'], (injected) => {
+    const skills = typeof injected.get === 'function' ? injected.get('skills') : undefined
+    if (skills === undefined || typeof skills.register !== 'function') {
+      console.warn('[ai-collaboration-bridge] skills service unavailable; skill not registered')
+      return
+    }
+    try {
+      ctx.effect(() => skills.register(definition))
+    } catch (error) {
+      console.warn('[ai-collaboration-bridge] skill not registered:', error?.code ?? 'error')
+    }
+  })
+}
+
+/**
+ * Run the package's own `send.py` in the Host process, so a session in a
+ * restricted shell still sends: the tool process is not confined by the agent's
+ * file sandbox, and it does not need the caller's shell for identity.
+ */
+function sendThroughPackage(root, sessionId, request) {
+  return new Promise((resolve) => {
+    const python = path.join(root, '.a2a-env', 'Scripts', 'python.exe')
+    const script = path.join(root, 'scripts', 'send.py')
+    if (!fs.existsSync(python)) {
+      resolve({ state: 'not_sent', error: '协作包的 Python 环境不存在：' + python })
+      return
+    }
+    const argv = ['-X', 'utf8', '-B', script, '--stdin', '--debug']
+    if (Number.isInteger(request.waitIdle)) {
+      argv.push('--wait-idle', String(request.waitIdle))
+      if (request.waitIdle === 0) argv.push('--queue')
+    }
+    let child
+    try {
+      child = spawn(python, argv, {
+        cwd: root,
+        windowsHide: true,
+        env: { ...process.env, DSH_SESSION_ID: sessionId ?? '' },
+      })
+    } catch (error) {
+      resolve({ state: 'not_sent', error: '无法启动协作包进程：' + (error?.code ?? 'error') })
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        // The close handler still settles the promise.
+      }
+    }, 900000)
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk
+    })
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      resolve({ state: 'not_sent', error: '无法启动协作包进程：' + (error?.code ?? 'error') })
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      const line = stdout.trim().split('\n').filter(Boolean).pop()
+      if (line) {
+        try {
+          resolve(JSON.parse(line))
+          return
+        } catch {
+          // Fall through to the diagnostic below.
+        }
+      }
+      const detail = (stderr || stdout).trim().split('\n').filter(Boolean).pop()
+      resolve({ state: 'not_sent', error: detail ?? ('send.py 退出码 ' + code) })
+    })
+    child.stdin.on('error', () => {})
+    child.stdin.end(JSON.stringify({ to: request.to, text: request.text }))
+  })
+}
+
+function centerRunning(root) {
   try {
-    if (typeof ctx.effect === 'function') ctx.effect(() => skills.register(definition))
-    else skills.register(definition)
-  } catch (error) {
-    console.warn('[ai-collaboration-bridge] skill not registered:', error?.code ?? 'error')
+    const state = JSON.parse(fs.readFileSync(path.join(root, 'runtime', 'a2a-service.json'), 'utf8'))
+    const pid = Number(state?.pid)
+    if (!Number.isInteger(pid) || pid <= 0) return false
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
   }
+}
+
+function registerSendTool(ctx, root) {
+  if (root === null) {
+    console.warn('[ai-collaboration-bridge] package root unknown; send tool not registered')
+    return
+  }
+  const definition = {
+    name: 'a2a_send',
+    description: '通过本机 ai-collaboration 协作包，给另一台设备或另一个软件的原聊天发一条消息，'
+      + '返回回执（state 为 accepted、queued、waiting、not_sent 或 uncertain）。'
+      + '在受限沙箱里也能用：它由 Host 进程执行，不经过会话的命令行沙箱。',
+    parameters: {
+      type: 'object',
+      properties: {
+        to: {
+          type: 'string',
+          description: '目标原聊天：chat://设备/软件/会话编号，或 设备/软件/标题，或 new:设备/软件。',
+        },
+        text: {
+          type: 'string',
+          description: '要发送的正文，纯文本。',
+        },
+        waitIdle: {
+          type: 'number',
+          description: '省略或 0 时不等目标空闲、直接排队；正数表示最多等这么多秒。',
+        },
+      },
+      required: ['to', 'text'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(args, value) {
+        const text = JSON.stringify(value)
+        return [{ type: 'text', text }]
+      },
+    },
+    timeoutMs: 900000,
+    async execute(args, exec) {
+      const to = typeof args?.to === 'string' ? args.to.trim() : ''
+      const text = typeof args?.text === 'string' ? args.text : ''
+      if (to === '' || text.trim() === '') {
+        return { state: 'not_sent', error: '需要目标地址和正文' }
+      }
+      let waitIdle = 0
+      if (args?.waitIdle !== undefined) {
+        if (!Number.isInteger(args.waitIdle) || args.waitIdle < 0 || args.waitIdle > 600) {
+          return { state: 'not_sent', error: 'waitIdle 需为 0 到 600 的整数' }
+        }
+        waitIdle = args.waitIdle
+      }
+      const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
+      const result = await sendThroughPackage(root, sessionId, { to, text, waitIdle })
+      if (result && result.state === 'not_sent' && !centerRunning(root)) {
+        return {
+          ...result,
+          hint: '协作包后台没有运行，先执行 a2a.ps1 -Mode Start 再发。',
+        }
+      }
+      return result
+    },
+  }
+  ctx.inject.call(ctx, ['tools'], (injected) => {
+    const tools = typeof injected.get === 'function' ? injected.get('tools') : undefined
+    if (tools === undefined || typeof tools.register !== 'function') {
+      console.warn('[ai-collaboration-bridge] tools service unavailable; send tool not registered')
+      return
+    }
+    try {
+      ctx.effect(() => tools.register(definition))
+    } catch (error) {
+      console.warn('[ai-collaboration-bridge] send tool not registered:', error?.code ?? 'error')
+    }
+  })
 }
 
 function expand(value, fallback) {
@@ -236,7 +388,9 @@ function errorStatus(error) {
 
 export function apply(ctx, rawConfig) {
   const config = defaults(rawConfig)
-  registerSkill(ctx)
+  const root = packageRoot()
+  registerSkill(ctx, root)
+  registerSendTool(ctx, root)
   let token
   try {
     token = loadToken(config.tokenFile)

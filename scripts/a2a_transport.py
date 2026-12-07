@@ -9,7 +9,7 @@ _NO_SENDER_CONTEXT = object()
 
 
 def invoke(root, local, peer, mode, text="", source="", message_id=None, origin=None, wait_idle=0, message_mode=False,
-           *, sender_context=_NO_SENDER_CONTEXT, delivery=None, lookup_id=None):
+           *, sender_context=_NO_SENDER_CONTEXT, delivery=None, lookup_id=None, debug=False):
     launch_options = {}
     if sender_context is not _NO_SENDER_CONTEXT:
         from send import _SENDER_IDENTITY_KEYS, _sender_environment
@@ -45,6 +45,7 @@ def invoke(root, local, peer, mode, text="", source="", message_id=None, origin=
         "local": local, "origin": origin,
         "background": bool(origin and mode == "send"),
         "message_mode": bool(message_mode),
+        "debug": bool(debug),
         **({"delivery": delivery} if delivery is not None else {}),
         **({"lookup_id": lookup_id} if lookup_id is not None else {}),
     }

@@ -274,6 +274,16 @@ class MessageClientTests(unittest.IsolatedAsyncioTestCase):
             send.run({"to": "Buddy", "text": "one"}, self.root)
         self.assertTrue(invoke.call_args.kwargs["message_mode"])
         self.assertTrue(invoke.call_args.args[2]["local_a2a"])
+
+    async def test_queue_flag_forwards_an_explicit_zero_wait(self):
+        # A zero wait means "do not idle-wait, queue it"; without the flag the
+        # caller has said nothing and the backend default must stay in force.
+        with mock.patch("a2a_transport.invoke", return_value={"state": "queued"}) as invoke:
+            send.run({"to": "Buddy", "text": "queue", "wait_idle": 0, "queue": True}, self.root)
+        self.assertEqual(invoke.call_args.kwargs["wait_idle"], 0)
+        with mock.patch("a2a_transport.invoke", return_value={"state": "waiting"}) as invoke:
+            send.run({"to": "Buddy", "text": "plain"}, self.root)
+        self.assertNotIn("wait_idle", invoke.call_args.kwargs)
         with self.assertRaises(BridgeError):
             send.run({"mode": "native-deliver", "to": "Buddy", "text": "bypass", "message_id": str(uuid.uuid4())}, self.root)
         with self.assertRaises(BridgeError):
