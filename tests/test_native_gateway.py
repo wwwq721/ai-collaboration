@@ -269,6 +269,16 @@ class NativeGateway(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await owner.get(path)).status_code, 200)
             self.assertEqual((await other.get(path + "?include_result=1")).status_code, 404)
 
+    async def test_zero_wait_is_accepted_as_the_queue_choice(self):
+        """A sender queues into a busy chat by naming wait 0, not by omitting it."""
+        source = ref(conversation="queue-source")
+        target = ref(conversation="queue-target")
+        async with self.sdk(source) as (sdk, _):
+            message_id, task = await self.submit(sdk, target, "queue please", wait_idle=0)
+            await self.terminal(sdk, task.id)
+        self.assertEqual(self.timings, [(target["software"], 0, True)])
+        self.assertEqual([call[1]["message"] for call in self.calls], ["queue please"])
+
     async def test_same_target_waits_while_another_chat_remains_independent(self):
         target = ref(conversation="busy-target")
         entered, release = self.gates[to_address(target)] = asyncio.Event(), asyncio.Event()

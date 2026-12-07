@@ -235,7 +235,9 @@ class DesktopExecutor(AgentExecutor):
             raise InvalidParamsError("消息来源或接收聊天未完成接入")
         existing_native = self.native_messages and requested_create is not True
         requested_wait = metadata.get("collaboration_wait_idle")
-        minimum_wait = 0 if self.native_messages else 1
+        # Zero is the explicit "do not wait" choice a sender makes when it asks
+        # to queue into a busy chat, so both entry styles must accept it.
+        minimum_wait = 0
         if requested_wait is not None and (type(requested_wait) not in (int, float) or
                 not minimum_wait <= requested_wait <= 600 or int(requested_wait) != requested_wait):
             raise InvalidParamsError("等待空闲秒数无效")
