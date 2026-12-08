@@ -19,6 +19,7 @@
 - 按协作包传来的消息号去重，重复投递不会产生第二条消息。
 - 向 DSH 技能目录登记一个 `ai-collaboration` 技能，任何会话都能加载它，看清目标地址格式、发信命令和回执判读，不必由用户转述。
 - 给 DSH 登记一个 `a2a_send` 工具：在 Host 进程里调用协作包的 `send.py`，所以处在受限沙箱里的会话也能发信，返回同一份回执 JSON。
+- 协作后台（a2a 中心）没在跑时，`a2a_send` 先在 Host 进程里执行包内的 `a2a.ps1 -Mode Start` 把它拉起来再发；另登记一个 `a2a_start` 工具单独做这件事。启动仍交给包自己的脚本，桥不写 `runtime/a2a-service.json`，否则包侧的 `-Mode Stop` 会认不出这个进程。
 - 只暴露会话编号、标题和忙闲；不读取、不返回会话正文，也不改写协作包的业务逻辑。
 
 ## 安装与配置
@@ -31,7 +32,7 @@
    - `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.json`（含 `protocol`、`base_url`、`bridge_version`、`written_at`）
 3. 协作包不保存桥配置，只读上面两个文件。DSH 换端口或重启后桥会重写状态文件，包侧下一次调用自动跟到新地址，不需要改 `local.json`。
 4. 同一插件同时登记 `ai-collaboration` 技能：正文取自本包的 `skill/SKILL.md`，插件按自身位置向上找到协作包根目录，把绝对路径写进技能正文。DSH 里任何会话都能在技能目录看到它并按需加载；找不到包根时（插件被复制安装到 profile 之外）技能正文会提示向用户确认目录，桥本身不受影响。
-5. 同一插件还登记 `a2a_send` 工具（参数 `to`、`text`、可选 `waitIdle`）。它用 Host 进程启动 `scripts/send.py --stdin`，因此不受会话命令行沙箱的文件和管道限制；工具与技能共用同一套地址与回执语义，包根目录找不到时不登记该工具。
+5. 同一插件还登记 `a2a_send` 工具（参数 `to`、`text`、可选 `waitIdle`）。它用 Host 进程启动 `scripts/send.py --stdin`，因此不受会话命令行沙箱的文件和管道限制；另有 `a2a_start` 工具，在 Host 进程里跑 `a2a.ps1 -Mode Start` 并确认后台已就绪。工具与技能共用同一套地址与回执语义，包根目录找不到时不登记该工具。
 6. 目标是本机 DSH 会话时，`a2a_send` 先走同机快路径：直接调用桥自己的 `POST /collab/dsh/v1/messages`（回环 + 令牌），不启动 Python、不经过协作包中心，也不做设备发现。回执带 `route: "loopback"`，中心的 `replies` 台账里没有这条记录；对方会话照常收到同样的【AI 来信】。快路径失败（会话不存在、不是普通会话、桥不可达）时自动退回包路径。
 
 ## 技能

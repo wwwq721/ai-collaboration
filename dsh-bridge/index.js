@@ -7,7 +7,7 @@
  * source of truth for sessions, titles, queueing and idempotency.
  */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -167,6 +167,59 @@ function centerRunning(root) {
   } catch {
     return false
   }
+}
+
+/**
+ * Run the package's own launcher, so its bookkeeping stays in one place: a
+ * state file written by anything else would leave a process that `-Mode Stop`
+ * cannot recognise. This runs in the Host, which is not confined by the calling
+ * session's file policy -- the reason a sandboxed chat cannot start it itself.
+ */
+async function startCenter(root) {
+  if (root === null) return { state: 'unavailable', error: '找不到协作包目录' }
+  if (centerRunning(root)) return { state: 'running', started: false }
+  const script = path.join(root, 'a2a.ps1')
+  if (!fs.existsSync(script)) return { state: 'unavailable', error: '协作包缺少 a2a.ps1' }
+  const shell = ['pwsh.exe', 'powershell.exe'].find(name => {
+    try {
+      return execFileSync('where.exe', [name], { stdio: ['ignore', 'pipe', 'ignore'] })
+        .toString('utf8').trim() !== ''
+    } catch {
+      return false
+    }
+  })
+  if (shell === undefined) return { state: 'unavailable', error: '本机没有 PowerShell' }
+  const output = await new Promise((resolve) => {
+    let child
+    try {
+      child = spawn(shell, [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', script, '-Mode', 'Start',
+      ], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (error) {
+      resolve({ code: -1, stdout: '', stderr: String(error?.code ?? 'error') })
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    child.on('error', (error) => resolve({ code: -1, stdout, stderr: String(error?.code ?? 'error') }))
+    child.on('close', (code) => resolve({ code, stdout, stderr }))
+  })
+  let result = null
+  try {
+    result = JSON.parse(output.stdout.trim().split('\n').pop())
+  } catch {
+    result = null
+  }
+  if (output.code !== 0 || result?.state !== 'running') {
+    return {
+      state: 'failed',
+      error: (output.stderr.trim() || output.stdout.trim() || '启动未确认').slice(0, 300),
+    }
+  }
+  return { state: 'running', started: true, url: result.url }
 }
 
 function bridgeEndpoint(config) {
@@ -345,18 +398,46 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
       const identity = localIdentity(root)
       const envelope = identity === null ? ''
         : 'chat://' + identity.deviceId + '/dsh/' + (sendingId ?? sessionId)
-      const result = await sendThroughPackage(root, sendingId, {
+      const send = () => sendThroughPackage(root, sendingId, {
         to, text: header + '\n\n' + text, waitIdle: args?.waitIdle,
         ...(sendingId === undefined ? {} : { registeredSession: sendingId }),
         ...(envelope === '' ? {} : { sourceConversation: envelope }),
       })
+      // A dead center used to end the letter with advice the caller could not
+      // follow from a confined session. Start it here instead, once, and only
+      // report the start when the resend still fails.
+      let started
+      if (!centerRunning(root)) started = await startCenter(root)
+      const result = await send()
       if (result && result.state === 'not_sent' && !centerRunning(root)) {
+        const retry = started?.state === 'running' ? null : await startCenter(root)
+        const after = retry === null || retry.state === 'running' ? await send() : null
+        if (after !== null && after.state !== 'not_sent') return after
         return {
           ...result,
-          hint: '协作包后台没有运行，先执行 a2a.ps1 -Mode Start 再发。',
+          hint: '协作包后台没有运行。在 DSH 里可直接说“启动协作后台”，本插件会在宿主进程里启动它；'
+            + '也可以在有权限的 PowerShell 里执行 a2a.ps1 -Mode Start。',
+          ...(retry === null ? {} : { start_error: retry.state === 'running' ? undefined : retry.error }),
         }
       }
       return result
+    },
+  }
+  const center = {
+    name: 'a2a_start',
+    description: '启动本机 ai-collaboration 协作包后台（a2a 中心）并确认它已在跑。'
+      + '在受限沙箱里也能用：它由 Host 进程执行，写的是包目录里的运行文件，'
+      + '不需要放开会话权限。已经在跑时什么也不做。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }]
+      },
+    },
+    timeoutMs: 120000,
+    async execute() {
+      return startCenter(root)
     },
   }
   ctx.inject.call(ctx, ['tools'], (injected) => {
@@ -365,10 +446,12 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
       console.warn('[ai-collaboration-bridge] tools service unavailable; send tool not registered')
       return
     }
-    try {
-      ctx.effect(() => tools.register(definition))
-    } catch (error) {
-      console.warn('[ai-collaboration-bridge] send tool not registered:', error?.code ?? 'error')
+    for (const entry of [definition, center]) {
+      try {
+        ctx.effect(() => tools.register(entry))
+      } catch (error) {
+        console.warn('[ai-collaboration-bridge] tool not registered:', entry.name, error?.code ?? 'error')
+      }
     }
   })
 }

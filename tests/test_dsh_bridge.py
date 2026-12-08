@@ -42,10 +42,20 @@ class BridgeSourceTests(unittest.TestCase):
         # envelope the plugin hands the package must be a full address.
         self.assertIn("'chat://' + identity.deviceId + '/dsh/'", self.source)
 
+    def test_the_center_is_started_by_the_package_script_not_by_the_bridge(self):
+        # Starting is the package's own script: a state file written here would
+        # leave a process that `a2a.ps1 -Mode Stop` cannot recognise.
+        self.assertIn("async function startCenter(", self.source)
+        self.assertIn("'-Mode', 'Start'", self.source)
+        self.assertIn("'a2a-service.json'", self.source)
+        self.assertIn("name: 'a2a_start'", self.source)
+        self.assertNotIn("writeFileSync(path.join(root, 'runtime', 'a2a-service.json')", self.source)
+
     def test_skill_does_not_send_people_to_widen_permissions(self):
         skill = (BRIDGE / "skill" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("不要为了发信去改会话权限", skill)
         self.assertIn("a2a_send", skill)
+        self.assertIn("a2a_start", skill)
 
 
 if __name__ == "__main__":
