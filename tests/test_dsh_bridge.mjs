@@ -8,15 +8,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const bridge = fileURLToPath(new URL('../dsh-bridge/index.js', import.meta.url))
 const id = 'session-11111111-2222-4333-8444-555555555555'
+const targetId = 'session-22222222-2222-4333-8444-555555555555'
+const localUrl = 'http://127.0.0.1:40000'
 
 async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bridge-test-'))
+  const temp = fs.realpathSync.native(os.tmpdir())
+  const root = fs.mkdtempSync(path.join(temp, 'dsh-bridge-test-'))
   t.after(() => {
-    assert.ok(path.relative(os.tmpdir(), root).startsWith('dsh-bridge-test-'))
-    fs.rmSync(root, { recursive: true, force: true })
+    const actual = fs.realpathSync.native(root)
+    assert.equal(path.dirname(actual), temp)
+    assert.ok(path.basename(actual).startsWith('dsh-bridge-test-'))
+    fs.rmSync(actual, { recursive: true, force: true })
   })
   for (const directory of ['dsh-bridge', 'dsh-bridge/skill', 'scripts']) fs.mkdirSync(path.join(root, directory))
   for (const file of ['SKILL.md', 'scripts/send.py', 'dsh-bridge/skill/SKILL.md']) fs.writeFileSync(path.join(root, file), '')
+  fs.writeFileSync(path.join(root, 'local.json'), JSON.stringify({ device_id: 'fixture-pc' }))
   const copy = path.join(root, 'dsh-bridge/index.mjs')
   fs.copyFileSync(bridge, copy)
   const tokenFile = path.join(root, 'token')
@@ -26,6 +32,7 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
   const handlers = new Map()
   const prefixes = new Map()
   const calls = []
+  let sendTool
   const rows = [{ id: 'existing', title: '已有位置', path: root, sessionIds: [] }]
   const session = { permission: 'default', model: null }
   const agent = { id, session, model: {
@@ -39,7 +46,7 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
         routes.set(path, handler)
         return () => routes.delete(path)
       },
-      getOrigin() { return null },
+      getOrigin() { return localUrl },
     },
     workspaceRegistry: {
       list() { return rows },
@@ -70,11 +77,11 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
       },
       async resolveAgent() { return { agent } },
       async prompt(packet) { calls.push(['prompt', packet.mode, session.permission]); return { accepted: true } },
-      async list() { return { items: [{ sessionId: id }] } },
+      async list() { return { items: [{ sessionId: id }, { sessionId: targetId }] } },
       async state() { return { running: true } },
     },
     skills: { register() {} },
-    tools: { register() {} },
+    tools: { register(definition) { sendTool = definition } },
   }
   const ctx = { get: (name) => services[name], effect: (fn) => fn(),
     inject(_requirements, callback) { callback(this) } }
@@ -91,7 +98,7 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
     })
     return { status, value }
   }
-  return { request, calls }
+  return { request, calls, sendTool }
 }
 
 test('checks DSH grouping and native read-only mode before the first message', async t => {
@@ -141,4 +148,37 @@ test('by-id queries and delivery resolve only the named conversation', async t =
   const routed = await request('POST', 'messages', { sessionId: bare, messageId: 'fixture-6', text: '正文' })
   assert.equal(routed.value.state, 'queued')
   assert.deepEqual(calls, [['prompt', 'queue', 'default']])
+})
+
+test('the DSH send tool uses the host spelling of its owner and a single source header', async t => {
+  const { sendTool } = await fixture(t)
+  const packets = []
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const packet = JSON.parse(options.body)
+    packets.push(packet)
+    return new Response(JSON.stringify({ ok: true, state: 'accepted', nativeId: packet.messageId }))
+  })
+  const bare = id.slice('session-'.length)
+  const result = await sendTool.execute({ to: '本机/dsh/' + targetId, text: '原始正文' },
+    { agent: { id: bare, session: { id: bare, header: {} } } })
+  assert.equal(result.state, 'accepted')
+  assert.equal(result.route, 'loopback')
+  assert.equal(packets.length, 1)
+  assert.equal(packets[0].sessionId, targetId)
+  assert.equal(packets[0].text, `来源　dsh\n来源对话　chat://fixture-pc/dsh/${id}\n\n原始正文`)
+  assert.equal(packets[0].mode, 'steer')
+})
+
+test('the DSH send tool distinguishes an identified child from an unverified chat', async t => {
+  const { sendTool } = await fixture(t)
+  const fetch = t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected send') })
+  const args = { to: '本机/dsh/' + targetId, text: '正文' }
+  const child = await sendTool.execute(args, { agent: { id, session: { id, header: { origin: 'subagent' } } } })
+  const unknown = await sendTool.execute(args, { agent: { id: 'not-in-directory' } })
+  const unowned = await sendTool.execute(args, {})
+  assert.match(child.error, /子代理会话/)
+  assert.match(unknown.error, /原生目录核验/)
+  assert.match(unowned.error, /未提供发件聊天/)
+  assert.deepEqual([child.state, unknown.state, unowned.state], ['not_sent', 'not_sent', 'not_sent'])
+  assert.equal(fetch.mock.callCount(), 0)
 })

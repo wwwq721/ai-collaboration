@@ -269,11 +269,17 @@ function registerSendTool(ctx, root, config, sessions) {
         }
         waitIdle = args.waitIdle
       }
-      const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
-      const caller = sessionId === undefined ? null : await findSession(sessions, sessionId).catch(() => null)
-      if (!caller || !isOrdinaryRoot(caller)) {
-        return { state: 'not_sent', error: '未核验 DSH 发件原聊天' }
+      // The tool receives its actual owner from the Host, including child agents.
+      const agent = exec?.agent
+      const sessionId = agent?.session?.id ?? agent?.id
+      const subagent = { state: 'not_sent', error: 'DSH 子代理会话不是原聊天，未发送' }
+      if (agent?.session?.header?.origin === 'subagent') return subagent
+      if (typeof sessionId !== 'string' || !sessionId) {
+        return { state: 'not_sent', error: 'DSH 工具调用未提供发件聊天' }
       }
+      const caller = await findSession(sessions, sessionId).catch(() => null)
+      if (!caller) return { state: 'not_sent', error: '未在 DSH 原生目录核验发件聊天' }
+      if (!isOrdinaryRoot(caller)) return subagent
       if (waitIdle === 0 && args.create_options === undefined) {
         const identity = localIdentity(root)
         const targetSession = localTarget(to, identity)

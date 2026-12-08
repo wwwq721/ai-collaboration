@@ -222,16 +222,27 @@ class DshTransport:
 
 
 def _raise_http(error):
-    try:
-        error.close()
-    except Exception:
-        pass
     code = error.code
+    problem = None
+    try:
+        if code == 409:
+            details = json.loads(error.read(4096))
+            if isinstance(details, dict):
+                problem = details.get("error")
+    except (AttributeError, OSError, ValueError):
+        pass
+    finally:
+        try:
+            error.close()
+        except (OSError, ValueError):
+            pass
     if code in {401, 403}:
         raise BridgeError("DSH 桥令牌不匹配或已失效，未发送") from error
     if code == 404:
         raise BridgeError("DSH 原聊天不存在或已归档，未发送") from error
     if code == 409:
+        if problem == "subagent-session":
+            raise BridgeError("DSH 子代理会话不是原聊天，未发送") from error
         raise BridgeError("DSH 原聊天当前不可接纳该消息，未发送") from error
     if 400 <= code < 500:
         raise BridgeError("DSH 桥拒绝了本次请求，未发送") from error

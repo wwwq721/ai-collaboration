@@ -129,6 +129,15 @@ class TransportTests(unittest.TestCase):
             self.transport(token="wrong").health()
         self.assertEqual(raised.exception.state, "not_sent")
 
+    def test_http_409_names_a_subagent_only_when_the_host_says_so(self):
+        path = "/collab/dsh/v1/sessions/session-a"
+        for reason, expected in (("subagent-session", "子代理会话"), ("session request rejected", "当前不可接纳")):
+            with self.subTest(reason=reason):
+                Handler.routes[path] = (409, {"ok": False, "state": "not_sent", "error": reason})
+                with self.assertRaisesRegex(BridgeError, expected) as raised:
+                    self.transport().session("session-a")
+                self.assertEqual(raised.exception.state, "not_sent")
+
     def test_http_500_after_post_is_uncertain(self):
         Handler.routes["/collab/dsh/v1/messages"] = (500, {"ok": False})
         with self.assertRaises(BridgeError) as raised:
