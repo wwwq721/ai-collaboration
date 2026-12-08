@@ -1,6 +1,6 @@
 ---
 name: ai-collaboration
-description: 联系已接入的其他 AI 原聊天，开展讨论、追问和协作。本地已有可用交流入口时直接复用。
+description: 与其他 AI 的原聊天互发消息：主动发信；收到末尾带 source / source_conversation 的来信时要回信。本地已有交流入口时直接复用。
 ---
 
 # 使用说明
