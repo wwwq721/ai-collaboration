@@ -185,6 +185,115 @@ def install_root(local):
     return max(candidates, key=order)
 
 
+def _database_path(config_dir):
+    """The app's own database; the configured profile is the folder holding it."""
+    folder = Path(config_dir)
+    direct = folder / "workbuddy.db"
+    if direct.is_file():
+        return direct
+    return folder.parent / "workbuddy.db"
+
+
+def projects(local):
+    """WorkBuddy's own project list, read without writing to its database.
+
+    A project is a folder: the app keeps every opened folder in `workspaces` and
+    stamps it on each chat as `cwd`. Reading it is the only way to turn a name a
+    person would say ("哥德巴赫猜想") into the folder the app would use.
+    """
+    database = _database_path(local["workbuddy_config"])
+    if not database.is_file():
+        return []
+    import sqlite3
+    try:
+        connection = sqlite3.connect("file:%s?mode=ro&immutable=1" % database.as_posix(), uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = connection.execute(
+            "select path from workspaces where path is not null order by last_opened_at desc").fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+    return [row[0].replace("/", os.sep) for row in rows if isinstance(row[0], str) and row[0]]
+
+
+def resolve_project(local, wanted):
+    """Turn a project name or folder into the folder WorkBuddy records for it."""
+    known = projects(local)
+    if not known:
+        raise BridgeError("读取不到 WorkBuddy 的项目列表，无法确定新聊天位置")
+    text = wanted.strip().rstrip("\\/")
+    # The app stores forward slashes; a person types whichever separator is at
+    # hand, so compare folder spellings rather than raw strings.
+    text = text.replace("/", os.sep).replace("\\", os.sep)
+    folded = text.casefold()
+    direct = [path for path in known if path.rstrip("\\/").casefold() == folded]
+    if direct:
+        return direct[0]
+    by_name = [path for path in known
+               if Path(path).name.casefold() == folded]
+    if len(by_name) == 1:
+        return by_name[0]
+    if len({path.rstrip("\\/").casefold() for path in by_name}) > 1:
+        raise BridgeError("WorkBuddy 有多个同名项目，请改用完整路径：%s" % "、".join(known[:5]))
+    raise BridgeError("WorkBuddy 没有名为 %s 的项目；已有：%s"
+                      % (wanted, "、".join(sorted(Path(path).name for path in known)[:8])))
+
+
+def project_chats(local, folder):
+    """Active chats the app recorded in this folder, newest first.
+
+    WorkBuddy keeps a chat's folder as its `cwd`; a project is only that folder.
+    """
+    database = _database_path(local["workbuddy_config"])
+    if not database.is_file():
+        return []
+    import sqlite3
+    try:
+        connection = sqlite3.connect("file:%s?mode=ro&immutable=1" % database.as_posix(), uri=True)
+    except sqlite3.Error:
+        return []
+    wanted = folder.replace("\\", "/").rstrip("/").casefold()
+    try:
+        rows = connection.execute(
+            "select id, title, cwd from sessions where deleted_at is null "
+            "and status = 'active' order by coalesce(last_activity_at, created_at) desc").fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+    chats = []
+    for chat_id, title, cwd in rows:
+        if not isinstance(chat_id, str) or not isinstance(cwd, str):
+            continue
+        if cwd.replace("\\", "/").rstrip("/").casefold() != wanted:
+            continue
+        chats.append((chat_id, title if isinstance(title, str) else ""))
+    return chats
+
+
+def _chat_folder(local, conversation_id):
+    """Which folder the app actually recorded for a chat; None when unknown."""
+    database = _database_path(local["workbuddy_config"])
+    if not database.is_file():
+        return None
+    import sqlite3
+    try:
+        connection = sqlite3.connect("file:%s?mode=ro&immutable=1" % database.as_posix(), uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        row = connection.execute("select cwd from sessions where id = ?",
+                                 (conversation_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    return row[0].replace("/", os.sep) if row and isinstance(row[0], str) else None
+
+
 def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None, query="", *, observe=False):
     from delivery_ticket import managed_pc
     if mode not in {"send", "status", "find_chats", "create_chat"}:
@@ -243,6 +352,13 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
         request["query"] = query
     if mode == "status" and observe:
         request["observeStatus"] = True
+    if creating:
+        # A new chat inherits the folder of a project the app already knows, so a
+        # task does not land in the app's throwaway workspace instead.
+        options = permit.get("create_options") if isinstance(permit, dict) else None
+        wanted = options.get("workspace") if isinstance(options, dict) else None
+        if isinstance(wanted, str) and wanted:
+            request["workspacePath"] = str(resolve_project(local, wanted))
     if guarded:
         from host_adapters import ChatRef
         port = local.get("a2a", {}).get("port", 8788)

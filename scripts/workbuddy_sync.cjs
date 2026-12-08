@@ -209,6 +209,10 @@ async function main() {
       snapshot = await request("wb:conversations:create", [{
         conversationId: input.conversationId, transport: "local", origin: "desktop", kind: "task",
         tags: {[CREATE_TAG]: createMarker},
+        // Placement, not authority: an unknown folder is refused by the host, and
+        // the caller only ever passes a folder the app already lists as a project.
+        ...(typeof input.workspacePath === "string" && input.workspacePath !== ""
+          ? {cwd: input.workspacePath} : {}),
       }]);
       // An empty/ambiguous create reply does not become a first-send attempt.
       // Recovery, if implemented later, must be a separate metadata-only step.

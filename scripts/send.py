@@ -179,6 +179,19 @@ def resolve_target(local, peers, selector, sender, *, create_options=None):
                                code="create_unsupported")
         from message_delivery import creation_options
         options = creation_options(create_options, capabilities)
+        if software == "workbuddy" and device == local["device_id"] and options.get("workspace"):
+            # WorkBuddy cannot place a new chat in a project: its create call takes
+            # no folder, so every new chat lands in a throwaway workspace. Reuse a
+            # chat the project already has instead of dropping the task elsewhere.
+            import workbuddy
+            folder = workbuddy.resolve_project(local, options["workspace"])
+            chats = workbuddy.project_chats(local, folder)
+            if chats:
+                chat_id, title = chats[0]
+                peer = peer_from_ref({"device_id": device, "software": software,
+                                      "conversation_id": chat_id})
+                return {**peer, "reused_chat": {"project": folder, "conversation_id": chat_id,
+                                                "title": title}}
         peer = peer_from_ref({"device_id": device, "software": software,
                               "conversation_id": str(uuid.uuid4())})
         return {**peer, "create_chat": True, **({"create_options": options} if options else {})}

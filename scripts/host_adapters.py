@@ -115,7 +115,7 @@ class NativeAdapter:
                 "minis": "native_follow_up_queue_or_reject"}
         minis_receiver = self.software == "minis" and self.local.get("platform") == "minis"
         creation = {"codex": {"workspace": "project", "model": True},
-                    "minis": {"workspace": "group", "model": True}, "workbuddy": {"model": True}}
+                    "minis": {"workspace": "group", "model": True}, "workbuddy": {"workspace": "project", "model": True}}
         return {"software": self.software, "available": None,
                 "target_original_chat": True, "idle_wake": True,
                 "busy_policy": busy[self.software], "status_supported": True,
