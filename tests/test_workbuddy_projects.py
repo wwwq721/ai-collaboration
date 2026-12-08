@@ -88,6 +88,18 @@ class CreatePlacementTests(unittest.TestCase):
         self.assertIn("workbuddy.project_chats(local, folder)", source)
         self.assertIn('"reused_chat"', source)
 
+    def test_reuse_is_a_choice_and_creating_stays_the_default(self):
+        # `new:` says it creates. Reuse happens only when the caller asks for it,
+        # so a fresh chat is never silently replaced by an old one.
+        source = (ROOT / "scripts" / "send.py").read_text(encoding="utf-8")
+        self.assertIn('"--reuse"', source)
+        reuse_line = next(line for line in source.splitlines() if "and reuse:" in line)
+        self.assertIn("options.get(\"workspace\")", reuse_line)
+        default_create = next(line for line in source.splitlines() if '"create_chat": True' in line)
+        self.assertIn('"create_chat": True', default_create)
+        # A project without any chat must refuse reuse instead of creating anyway.
+        self.assertIn("无法复用", source)
+
 
 if __name__ == "__main__":
     unittest.main()

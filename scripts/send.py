@@ -143,7 +143,7 @@ def _target_scope(local, peers, scope):
     raise TargetChoice("请将目标写成设备/软件/聊天标题，或使用明确原聊天地址", code="target_scope_required")
 
 
-def resolve_target(local, peers, selector, sender, *, create_options=None):
+def resolve_target(local, peers, selector, sender, *, create_options=None, reuse=False):
     """Resolve titles once; clear addresses never need a directory lookup."""
     tailnet = local.get("network", {}).get("mode") == "tailnet"
     if tailnet:
@@ -179,19 +179,22 @@ def resolve_target(local, peers, selector, sender, *, create_options=None):
                                code="create_unsupported")
         from message_delivery import creation_options
         options = creation_options(create_options, capabilities)
-        if software == "workbuddy" and device == local["device_id"] and options.get("workspace"):
+        if software == "workbuddy" and device == local["device_id"] and options.get("workspace") and reuse:
             # WorkBuddy cannot place a new chat in a project: its create call takes
-            # no folder, so every new chat lands in a throwaway workspace. Reuse a
-            # chat the project already has instead of dropping the task elsewhere.
+            # no folder, so a created chat lands in the app's throwaway workspace.
+            # Reuse only when asked; `new:` still creates, as it says it does.
             import workbuddy
             folder = workbuddy.resolve_project(local, options["workspace"])
             chats = workbuddy.project_chats(local, folder)
-            if chats:
-                chat_id, title = chats[0]
-                peer = peer_from_ref({"device_id": device, "software": software,
-                                      "conversation_id": chat_id})
-                return {**peer, "reused_chat": {"project": folder, "conversation_id": chat_id,
-                                                "title": title}}
+            if not chats:
+                raise BridgeError("WorkBuddy 项目 %s 里还没有聊天，无法复用；去掉 --reuse 可新建" % folder)
+            chat_id, title = chats[0]
+            peer = peer_from_ref({"device_id": device, "software": software,
+                                  "conversation_id": chat_id})
+            return {**peer, "reused_chat": {"project": folder, "conversation_id": chat_id,
+                                            "title": title}}
+        if reuse and software == "workbuddy":
+            raise BridgeError("复用已有聊天需要同时给出 --workspace 项目名")
         peer = peer_from_ref({"device_id": device, "software": software,
                               "conversation_id": str(uuid.uuid4())})
         return {**peer, "create_chat": True, **({"create_options": options} if options else {})}
@@ -812,6 +815,7 @@ def run(request, root=ROOT, *, sender_context=_NO_SENDER_CONTEXT):
     if native_v2(local) and mode != "send" and alias.startswith("new:"):
         raise TargetChoice("查询请使用上次返回的明确聊天地址，不能重新请求新建", code="create_status_needs_address")
     target = (resolve_target(local, peers, alias, resolve_sender(),
+                             reuse=request.get("reuse") is True,
                              **({"create_options": create_options} if create_options else {})) if native_v2(local)
               else peer_at(peers, alias))
     if managed(local) or message_enabled(local):
@@ -937,6 +941,8 @@ def main():
     parser.add_argument("--queue", action="store_true",
                         help="目标在跑时直接排进它的队列，不等当前轮结束")
     parser.add_argument("--workspace", help="仅用于 new:，目标软件中的已有项目、分组或本机登记目录")
+    parser.add_argument("--reuse", action="store_true",
+                        help="仅用于 new:，把信发进该项目已有的聊天，不新建")
     parser.add_argument("--permission", help="仅用于 new:，目标软件支持的新聊天权限")
     parser.add_argument("--model", help="仅用于 new:，目标软件可用的模型编号")
     parser.add_argument("--debug", action="store_true")
@@ -984,6 +990,7 @@ def main():
                        **({"lookup_id": args.message_id} if args.message_id is not None else {}),
                        **({"delivery": args.delivery} if args.delivery is not None else {}),
                        **({"create_options": options} if options else {}),
+                       **({"reuse": True} if args.reuse else {}),
                        **({"software": args.software} if args.software else {})}
         result = run(request)
         print(json.dumps(result, ensure_ascii=ascii_only), flush=True)
