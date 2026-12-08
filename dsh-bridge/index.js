@@ -153,6 +153,8 @@ function sendThroughPackage(root, sessionId, request) {
     if (typeof request.sourceConversation === 'string' && request.sourceConversation !== '') {
       payload.source_conversation = request.sourceConversation
     }
+    if (request.createOptions !== undefined) payload.create_options = request.createOptions
+    if (request.reuse === true) payload.reuse = true
     child.stdin.end(JSON.stringify(payload))
   })
 }
@@ -301,6 +303,15 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
           type: 'number',
           description: '省略或 0 时不等目标空闲、直接排队；正数表示最多等这么多秒。',
         },
+        workspace: {
+          type: 'string',
+          description: '仅用于 new:，目标软件里的项目名或本机目录；WorkBuddy 的新聊天落不进项目，'
+            + '要进项目请同时用 reuse。',
+        },
+        reuse: {
+          type: 'boolean',
+          description: '仅用于 new: 且同时给 workspace：把信发进该项目已有的聊天，不新建。',
+        },
       },
       required: ['to', 'text'],
       additionalProperties: false,
@@ -326,6 +337,14 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
         }
         waitIdle = args.waitIdle
       }
+      const workspace = typeof args?.workspace === 'string' ? args.workspace.trim() : ''
+      if (workspace !== '' && !to.startsWith('new:')) {
+        return { state: 'not_sent', error: 'workspace 只能和 new: 一起用' }
+      }
+      if (args?.reuse === true && workspace === '') {
+        return { state: 'not_sent', error: 'reuse 需要同时给出 workspace 项目名' }
+      }
+      const createOptions = workspace === '' ? undefined : { workspace }
       const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
       // The host knows the registered spelling of a chat; the environment only
       // carries a convention. Resolve it against the directory snapshot.
@@ -402,6 +421,8 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
         to, text: header + '\n\n' + text, waitIdle: args?.waitIdle,
         ...(sendingId === undefined ? {} : { registeredSession: sendingId }),
         ...(envelope === '' ? {} : { sourceConversation: envelope }),
+        ...(createOptions === undefined ? {} : { createOptions }),
+        ...(args?.reuse === true ? { reuse: true } : {}),
       })
       // A dead center used to end the letter with advice the caller could not
       // follow from a confined session. Start it here instead, once, and only

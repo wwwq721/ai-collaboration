@@ -42,6 +42,15 @@ class BridgeSourceTests(unittest.TestCase):
         # envelope the plugin hands the package must be a full address.
         self.assertIn("'chat://' + identity.deviceId + '/dsh/'", self.source)
 
+    def test_a_new_chat_can_name_its_project_from_the_tool(self):
+        # The command line learned `--workspace`/`--reuse`; a DSH session that
+        # only has the tool must be able to ask for the same two things.
+        self.assertIn("workspace: {", self.source)
+        self.assertIn("reuse: {", self.source)
+        self.assertIn("payload.create_options = request.createOptions", self.source)
+        self.assertIn("payload.reuse = true", self.source)
+        self.assertIn("reuse 需要同时给出 workspace 项目名", self.source)
+
     def test_the_center_is_started_by_the_package_script_not_by_the_bridge(self):
         # Starting is the package's own script: a state file written here would
         # leave a process that `a2a.ps1 -Mode Stop` cannot recognise.
