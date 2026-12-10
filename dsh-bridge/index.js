@@ -83,7 +83,7 @@ function registerSkill(ctx, root) {
  * restricted shell still sends: the tool process is not confined by the agent's
  * file sandbox, and it does not need the caller's shell for identity.
  */
-function sendThroughPackage(root, sessionId, request) {
+function runPackage(root, sessionId, extraArgv, request) {
   return new Promise((resolve) => {
     const python = path.join(root, '.a2a-env', 'Scripts', 'python.exe')
     const script = path.join(root, 'scripts', 'send.py')
@@ -91,11 +91,7 @@ function sendThroughPackage(root, sessionId, request) {
       resolve({ state: 'not_sent', error: '协作包的 Python 环境不存在：' + python })
       return
     }
-    const argv = ['-X', 'utf8', '-B', script, '--stdin', '--debug']
-    if (Number.isInteger(request.waitIdle)) {
-      argv.push('--wait-idle', String(request.waitIdle))
-      if (request.waitIdle === 0) argv.push('--queue')
-    }
+    const argv = ['-X', 'utf8', '-B', script, ...extraArgv]
     let child
     try {
       child = spawn(python, argv, {
@@ -106,7 +102,7 @@ function sendThroughPackage(root, sessionId, request) {
           DSH_SESSION_ID: sessionId ?? '',
           // The host knows the registered spelling of the calling chat; the
           // package otherwise trusts the environment's convention.
-          ...(request.registeredSession === undefined
+          ...(request === undefined || request.registeredSession === undefined
             ? { A2A_SOURCE_CONVERSATION: '' }
             : { A2A_SOURCE_CONVERSATION: request.registeredSession }),
         },
@@ -149,6 +145,10 @@ function sendThroughPackage(root, sessionId, request) {
       resolve({ state: 'not_sent', error: detail ?? ('send.py 退出码 ' + code) })
     })
     child.stdin.on('error', () => {})
+    if (request === undefined || request.noPayload === true) {
+      child.stdin.end()
+      return
+    }
     const payload = { to: request.to, text: request.text }
     if (typeof request.sourceConversation === 'string' && request.sourceConversation !== '') {
       payload.source_conversation = request.sourceConversation
@@ -157,6 +157,32 @@ function sendThroughPackage(root, sessionId, request) {
     if (request.reuse === true) payload.reuse = true
     child.stdin.end(JSON.stringify(payload))
   })
+}
+
+function sendThroughPackage(root, sessionId, request) {
+  const useFile = typeof request.filePath === 'string' && request.filePath !== ''
+  const extra = []
+  if (useFile) {
+    // A body file rules out `--stdin`, so the new-chat choices travel as flags.
+    extra.push('--file', request.filePath, request.to)
+    const options = request.createOptions ?? {}
+    if (typeof options.workspace === 'string') extra.push('--workspace', options.workspace)
+    if (typeof options.model === 'string') extra.push('--model', options.model)
+    if (typeof options.permission === 'string') extra.push('--permission', options.permission)
+  } else {
+    // With `--stdin` the package takes new-chat options from the JSON body only.
+    extra.push('--stdin')
+  }
+  if (Number.isInteger(request.waitIdle)) {
+    extra.push('--wait-idle', String(request.waitIdle))
+    if (request.waitIdle === 0) extra.push('--queue')
+  }
+  if (request.delivery === 'insert' || request.delivery === 'wait') {
+    extra.push('--delivery', request.delivery)
+  }
+  if (request.reuse === true) extra.push('--reuse')
+  extra.push('--debug')
+  return runPackage(root, sessionId, extra, useFile ? { noPayload: true } : request)
 }
 
 function centerRunning(root) {
@@ -283,6 +309,24 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
     console.warn('[ai-collaboration-bridge] package root unknown; send tool not registered')
     return
   }
+  /**
+   * The host knows the registered spelling of a chat; the environment only
+   * carries a convention. Every tool that acts as the calling chat resolves it
+   * here, so a receipt written by one tool is still found by another.
+   */
+  async function currentNames(exec) {
+    const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
+    const known = knownSessionsFor === undefined ? async () => null : knownSessionsFor()
+    const usableId = async (name) => {
+      if (name === undefined) return undefined
+      const registered = await known(name)
+      if (typeof registered === 'string') return registered
+      if (name.startsWith('session-') || !(await trustBareId(name))) return undefined
+      const prefixed = 'session-' + name
+      return (await known(prefixed)) === null ? undefined : prefixed
+    }
+    return { sessionId, sendingId: await usableId(sessionId), known, usableId }
+  }
   const definition = {
     name: 'a2a_send',
     description: '通过本机 ai-collaboration 协作包，给另一台设备或另一个软件的原聊天发一条消息，'
@@ -312,8 +356,25 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
           type: 'boolean',
           description: '仅用于 new: 且同时给 workspace：把信发进该项目已有的聊天，不新建。',
         },
+        model: {
+          type: 'string',
+          description: '仅用于 new:，目标软件可用的模型编号。',
+        },
+        permission: {
+          type: 'string',
+          description: '仅用于 new:，目标软件支持的新聊天权限名。',
+        },
+        file: {
+          type: 'string',
+          description: '把发件端这个文件作为正文（UTF-8），代替 text；正文很长时用它。',
+        },
+        delivery: {
+          type: 'string',
+          enum: ['insert', 'wait'],
+          description: '向当前轮追加（insert）或等当前轮结束（wait）；仅对已有原聊天有效。',
+        },
       },
-      required: ['to', 'text'],
+      required: ['to'],
       additionalProperties: false,
     },
     output: {
@@ -327,8 +388,12 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
     async execute(args, exec) {
       const to = typeof args?.to === 'string' ? args.to.trim() : ''
       const text = typeof args?.text === 'string' ? args.text : ''
-      if (to === '' || text.trim() === '') {
-        return { state: 'not_sent', error: '需要目标地址和正文' }
+      const filePath = typeof args?.file === 'string' ? args.file.trim() : ''
+      if (to === '' || (text.trim() === '' && filePath === '')) {
+        return { state: 'not_sent', error: '需要目标地址和正文（text 或 file）' }
+      }
+      if (filePath !== '' && text.trim() !== '') {
+        return { state: 'not_sent', error: 'text 和 file 只能给一个' }
       }
       let waitIdle = 0
       if (args?.waitIdle !== undefined) {
@@ -338,31 +403,23 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
         waitIdle = args.waitIdle
       }
       const workspace = typeof args?.workspace === 'string' ? args.workspace.trim() : ''
-      if (workspace !== '' && !to.startsWith('new:')) {
-        return { state: 'not_sent', error: 'workspace 只能和 new: 一起用' }
+      const model = typeof args?.model === 'string' ? args.model.trim() : ''
+      const permission = typeof args?.permission === 'string' ? args.permission.trim() : ''
+      if ((workspace !== '' || model !== '' || permission !== '') && !to.startsWith('new:')) {
+        return { state: 'not_sent', error: 'workspace、model、permission 只能和 new: 一起用' }
       }
       if (args?.reuse === true && workspace === '') {
         return { state: 'not_sent', error: 'reuse 需要同时给出 workspace 项目名' }
       }
-      const createOptions = workspace === '' ? undefined : { workspace }
-      const sessionId = typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined
-      // The host knows the registered spelling of a chat; the environment only
-      // carries a convention. Resolve it against the directory snapshot.
-      const known = knownSessionsFor === undefined ? async () => null : knownSessionsFor()
-      /**
-       * The name the package may authenticate. A bare id the desktop does not
-       * list is only trusted with the prefixed spelling when this host is known
-       * to register ids that way; guessing it blind would rename the sender.
-       */
-      const usableId = async (name) => {
-        if (name === undefined) return undefined
-        const registered = await known(name)
-        if (typeof registered === 'string') return registered
-        if (name.startsWith('session-') || !(await trustBareId(name))) return undefined
-        const prefixed = 'session-' + name
-        return (await known(prefixed)) === null ? undefined : prefixed
+      if (args?.delivery !== undefined && args.delivery !== 'insert' && args.delivery !== 'wait') {
+        return { state: 'not_sent', error: 'delivery 只能是 insert 或 wait' }
       }
-      const sendingId = await usableId(sessionId)
+      const createOptions = workspace === '' && model === '' && permission === ''
+        ? undefined
+        : { ...(workspace === '' ? {} : { workspace }),
+            ...(model === '' ? {} : { model }),
+            ...(permission === '' ? {} : { permission }) }
+      const { sessionId, sendingId, known, usableId } = await currentNames(exec)
       /**
        * Address the receiver can reply to. A name this host knows is handed out
        * exactly as registered ("session-..." or bare); an environment name that
@@ -419,6 +476,8 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
         : 'chat://' + identity.deviceId + '/dsh/' + (sendingId ?? sessionId)
       const send = () => sendThroughPackage(root, sendingId, {
         to, text: header + '\n\n' + text, waitIdle: args?.waitIdle,
+        ...(filePath === '' ? {} : { filePath }),
+        ...(args?.delivery === undefined ? {} : { delivery: args.delivery }),
         ...(sendingId === undefined ? {} : { registeredSession: sendingId }),
         ...(envelope === '' ? {} : { sourceConversation: envelope }),
         ...(createOptions === undefined ? {} : { createOptions }),
@@ -461,13 +520,89 @@ function registerSendTool(ctx, root, config, knownSessionsFor, trustBareId = asy
       return startCenter(root)
     },
   }
+  const list = {
+    name: 'a2a_list',
+    description: '列出本机和私网内其它设备、每台设备上装了哪些可联系的软件（如 dsh、codex、workbuddy）。'
+      + '发信前不知道对方设备名或装了哪个软件时先调它。由 Host 进程执行，受限会话也能用。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }]
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args, exec) {
+      const { sendingId } = await currentNames(exec)
+      return runPackage(root, sendingId, ['--list'], { registeredSession: sendingId, noPayload: true })
+    },
+  }
+  const status = {
+    name: 'a2a_status',
+    description: '查询本原聊天此前发出的一条消息的进度与回执。只有原发件聊天查得到，'
+      + '换别人查会回 not_found。',
+    parameters: {
+      type: 'object',
+      properties: {
+        messageId: { type: 'string', description: 'a2a_send 回执里的 message_id。' },
+      },
+      required: ['messageId'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }]
+      },
+    },
+    timeoutMs: 120000,
+    async execute(args, exec) {
+      const messageId = typeof args?.messageId === 'string' ? args.messageId.trim() : ''
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(messageId)) {
+        return { state: 'not_sent', error: 'messageId 格式不受支持' }
+      }
+      const sessionIdForStatus = await currentNames(exec)
+      return runPackage(root, sessionIdForStatus.sendingId ?? sessionIdForStatus.sessionId,
+        ['--status', '--message-id', messageId],
+        { registeredSession: sessionIdForStatus.sendingId, noPayload: true })
+    },
+  }
+  const check = {
+    name: 'a2a_check',
+    description: '检查本机某个软件的协作依赖是否就绪（软件可用、桥或接口在位）。'
+      + '接入新软件或排查“发不出去”时先看它。',
+    parameters: {
+      type: 'object',
+      properties: {
+        software: { type: 'string', description: '软件名，如 dsh、codex、workbuddy；省略则检查全部已接软件。' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }]
+      },
+    },
+    timeoutMs: 180000,
+    async execute(args, exec) {
+      const software = typeof args?.software === 'string' ? args.software.trim() : ''
+      if (software !== '' && !/^[a-z][a-z0-9_-]{0,31}$/.test(software)) {
+        return { state: 'not_sent', error: 'software 名称格式不受支持' }
+      }
+      const names = await currentNames(exec)
+      return runPackage(root, names.sendingId ?? names.sessionId,
+        software === '' ? ['--check'] : ['--check', '--software', software],
+        { registeredSession: names.sendingId, noPayload: true })
+    },
+  }
   ctx.inject.call(ctx, ['tools'], (injected) => {
     const tools = typeof injected.get === 'function' ? injected.get('tools') : undefined
     if (tools === undefined || typeof tools.register !== 'function') {
       console.warn('[ai-collaboration-bridge] tools service unavailable; send tool not registered')
       return
     }
-    for (const entry of [definition, center]) {
+    for (const entry of [definition, center, list, status, check]) {
       try {
         ctx.effect(() => tools.register(entry))
       } catch (error) {

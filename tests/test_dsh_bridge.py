@@ -47,9 +47,24 @@ class BridgeSourceTests(unittest.TestCase):
         # only has the tool must be able to ask for the same two things.
         self.assertIn("workspace: {", self.source)
         self.assertIn("reuse: {", self.source)
+        # `--stdin` keeps the options in the body; a body file must use flags,
+        # because the package refuses to mix `--stdin` with creation flags.
         self.assertIn("payload.create_options = request.createOptions", self.source)
-        self.assertIn("payload.reuse = true", self.source)
+        self.assertIn("extra.push('--workspace', options.workspace)", self.source)
+        self.assertIn("extra.push('--reuse')", self.source)
         self.assertIn("reuse 需要同时给出 workspace 项目名", self.source)
+
+    def test_the_tool_surface_covers_the_sending_command(self):
+        # A session with no shell reads the package only through these tools, so
+        # a package capability missing here is missing for that session entirely.
+        for name in ("a2a_send", "a2a_start", "a2a_list", "a2a_status", "a2a_check"):
+            self.assertIn("name: '%s'" % name, self.source, name)
+        self.assertIn("['--list']", self.source)
+        self.assertIn("['--status', '--message-id', messageId]", self.source)
+        self.assertIn("'--check'", self.source)
+        # Same sending-command surface: long body, delivery choice, new-chat options.
+        for flag in ("'--file'", "'--delivery'", "'--model'", "'--permission'", "'--queue'"):
+            self.assertIn(flag, self.source, flag)
 
     def test_the_center_is_started_by_the_package_script_not_by_the_bridge(self):
         # Starting is the package's own script: a state file written here would
