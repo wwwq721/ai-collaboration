@@ -7,7 +7,7 @@
  * source of truth for sessions, titles, queueing and idempotency.
  */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -83,67 +83,61 @@ function registerSkill(ctx, root) {
  * restricted shell still sends: the tool process is not confined by the agent's
  * file sandbox, and it does not need the caller's shell for identity.
  */
-function sendThroughPackage(root, sessionId, request) {
+function runPackage(root, sessionId, args, { request, signal, timeout = 120000 } = {}) {
+  const python = path.join(root, '.a2a-env', 'Scripts', 'python.exe')
+  const script = path.join(root, 'scripts', 'send.py')
+  if (!fs.existsSync(python)) {
+    return { state: 'not_sent', error: '协作包的 Python 环境不存在' }
+  }
   return new Promise((resolve) => {
-    const python = path.join(root, '.a2a-env', 'Scripts', 'python.exe')
-    const script = path.join(root, 'scripts', 'send.py')
-    if (!fs.existsSync(python)) {
-      resolve({ state: 'not_sent', error: '协作包的 Python 环境不存在：' + python })
-      return
-    }
-    const argv = ['-X', 'utf8', '-B', script, '--stdin', '--debug']
-    if (Number.isInteger(request.waitIdle)) {
-      argv.push('--wait-idle', String(request.waitIdle))
-      if (request.waitIdle === 0) argv.push('--queue')
-    }
-    let child
-    try {
-      child = spawn(python, argv, {
-        cwd: root,
-        windowsHide: true,
-        env: { ...process.env, DSH_SESSION_ID: sessionId ?? '' },
-      })
-    } catch (error) {
-      resolve({ state: 'not_sent', error: '无法启动协作包进程：' + (error?.code ?? 'error') })
-      return
-    }
-    let stdout = ''
-    let stderr = ''
-    const timer = setTimeout(() => {
-      try {
-        child.kill()
-      } catch {
-        // The close handler still settles the promise.
-      }
-    }, 900000)
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk
-    })
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk
-    })
-    child.on('error', (error) => {
-      clearTimeout(timer)
-      resolve({ state: 'not_sent', error: '无法启动协作包进程：' + (error?.code ?? 'error') })
-    })
-    child.on('close', (code) => {
-      clearTimeout(timer)
-      const line = stdout.trim().split('\n').filter(Boolean).pop()
+    let started = false
+    const child = execFile(python, ['-X', 'utf8', '-B', script, ...args], {
+      cwd: root, windowsHide: true, timeout, signal, maxBuffer: 1024 * 1024,
+      env: { ...process.env, DSH_SESSION_ID: sessionId },
+    }, (_error, stdout) => {
+      const line = stdout.trim().split('\n').pop()
       if (line) {
         try {
-          resolve(JSON.parse(line))
-          return
+          const result = JSON.parse(line)
+          if (result && typeof result === 'object' && !Array.isArray(result)) {
+            resolve(result)
+            return
+          }
         } catch {
-          // Fall through to the diagnostic below.
+          // Do not return raw process output.
         }
       }
-      const detail = (stderr || stdout).trim().split('\n').filter(Boolean).pop()
-      resolve({ state: 'not_sent', error: detail ?? ('send.py 退出码 ' + code) })
+      resolve(request && started
+        ? { state: 'uncertain', error: '协作包未返回有效回执，请核对原消息' }
+        : { state: 'not_sent', error: '协作包未返回有效结果' })
     })
-    child.stdin.on('error', () => {})
-    child.stdin.end(JSON.stringify({ to: request.to, text: request.text,
-      create_options: request.create_options, reuse: request.reuse }))
+    child.once('spawn', () => { started = true })
+    child.stdin?.on('error', () => {})
+    child.stdin?.end(request === undefined ? undefined : JSON.stringify(request))
   })
+}
+
+async function readBodyFile(files, caller, filename, exec) {
+  const cwd = caller.cwd
+  if (!files || typeof files.readBytes !== 'function' || typeof files.contains !== 'function' ||
+      typeof cwd !== 'string' || !path.isAbsolute(cwd) || exec.environment !== undefined) {
+    return { error: 'DSH 未提供可核验的本机工作区文件入口，请填正文' }
+  }
+  const { signal } = exec
+  try {
+    const workspace = await files.resolve(cwd, { signal })
+    const target = await files.resolve(filename, { cwd, signal })
+    if (!files.contains(workspace, target) || (await files.stat(target, signal))?.type !== 'file') {
+      return { error: 'file 须指向发件原聊天工作区内的普通文件' }
+    }
+    const bytes = await files.readBytes(target, signal, MAX_BODY + 3)
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    if (Buffer.byteLength(text) > MAX_BODY) return { error: '正文超过 64 KiB，未发送' }
+    return { text }
+  } catch (error) {
+    return { error: error?.code === 'FS_TOO_LARGE'
+      ? '正文超过 64 KiB，未发送' : '无法读取工作区内的 UTF-8 正文文件' }
+  }
 }
 
 function centerRunning(root) {
@@ -230,7 +224,7 @@ async function loopbackSend(endpoint, payload) {
   return { state: 'uncertain' }
 }
 
-function registerSendTool(ctx, root, config, sessions) {
+function registerTools(ctx, root, config, sessions) {
   if (root === null) {
     console.warn('[ai-collaboration-bridge] package root unknown; send tool not registered')
     return
@@ -250,6 +244,10 @@ function registerSendTool(ctx, root, config, sessions) {
     if (!caller) return { error: '未在 DSH 原生目录核验发件聊天' }
     return isOrdinaryRoot(caller) ? { caller } : { error: subagent }
   }
+  const output = {
+    schema: { type: 'object', additionalProperties: true },
+    render(_args, value) { return [{ type: 'text', text: JSON.stringify(value) }] },
+  }
   const definition = {
     name: 'a2a_send',
     description: '通过本机 ai-collaboration 协作包，给另一台设备或另一个软件的原聊天发一条消息，'
@@ -266,6 +264,14 @@ function registerSendTool(ctx, root, config, sessions) {
           type: 'string',
           description: '要发送的正文，纯文本。',
         },
+        file: {
+          type: 'string',
+          description: '跨设备发送时可用发件原聊天工作区内的 UTF-8 文件替代 text。',
+        },
+        delivery: {
+          type: 'string', enum: ['insert', 'wait'],
+          description: '只用于已有原聊天。insert 直接追加，wait 等待当前轮结束。',
+        },
         waitIdle: {
           type: 'number',
           description: '可省略以使用默认投递；正数表示最多等这么多秒。',
@@ -279,24 +285,21 @@ function registerSendTool(ctx, root, config, sessions) {
           additionalProperties: false,
         },
         workspace: { type: 'string', description: '仅用于 new:，与 create_options.workspace 含义相同。' },
+        model: { type: 'string', description: '仅用于 new:，与 create_options.model 含义相同。' },
+        permission: { type: 'string', description: '仅用于 new:，与 create_options.permission 含义相同。' },
         reuse: { type: 'boolean', description: '配合 workspace 复用本机 WorkBuddy 已有分区的原聊天。' },
       },
-      required: ['to', 'text'],
+      required: ['to'],
       additionalProperties: false,
     },
-    output: {
-      schema: { type: 'object', additionalProperties: true },
-      render(args, value) {
-        const text = JSON.stringify(value)
-        return [{ type: 'text', text }]
-      },
-    },
+    output,
     timeoutMs: 900000,
     async execute(args, exec) {
       const to = typeof args?.to === 'string' ? args.to.trim() : ''
-      const text = typeof args?.text === 'string' ? args.text : ''
-      if (to === '' || text.trim() === '') {
-        return { state: 'not_sent', error: '需要目标地址和正文' }
+      let text = typeof args?.text === 'string' ? args.text : ''
+      const file = typeof args?.file === 'string' ? args.file.trim() : ''
+      if (to === '' || Boolean(text.trim()) === Boolean(file)) {
+        return { state: 'not_sent', error: '需要目标地址，并且从 text 或 file 中选一种正文' }
       }
       let waitIdle = 0
       if (args?.waitIdle !== undefined) {
@@ -305,14 +308,26 @@ function registerSendTool(ctx, root, config, sessions) {
         }
         waitIdle = args.waitIdle
       }
-      if (args.workspace !== undefined && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
-        return { state: 'not_sent', error: '需要有效的工作区名称' }
+      const { delivery } = args
+      if (delivery !== undefined && !['insert', 'wait'].includes(delivery)) {
+        return { state: 'not_sent', error: 'delivery 只能是 insert 或 wait' }
       }
-      if (args.workspace !== undefined && args.create_options?.workspace !== undefined &&
-        args.workspace !== args.create_options.workspace) {
-        return { state: 'not_sent', error: '两处工作区选项不一致' }
+      if (delivery !== undefined && (to.startsWith('new:') || (delivery === 'insert' && waitIdle > 0))) {
+        return { state: 'not_sent', error: 'delivery 用于已有原聊天，insert 不能和正数 waitIdle 同时使用' }
       }
-      const options = args.workspace === undefined ? args.create_options : { ...args.create_options, workspace: args.workspace }
+      let options = args.create_options
+      for (const key of ['workspace', 'model', 'permission']) {
+        const value = args[key]
+        if (value === undefined) continue
+        const label = key === 'workspace' ? '工作区' : key
+        if (typeof value !== 'string' || !value.trim()) {
+          return { state: 'not_sent', error: '需要有效的' + label + '选项' }
+        }
+        if (options?.[key] !== undefined && value !== options[key]) {
+          return { state: 'not_sent', error: '两处' + label + '选项不一致' }
+        }
+        options = { ...options, [key]: value }
+      }
       if ((options !== undefined || args.reuse === true) && !to.startsWith('new:')) {
         return { state: 'not_sent', error: '工作区、模型与复用选项须配合 new: 使用' }
       }
@@ -321,8 +336,17 @@ function registerSendTool(ctx, root, config, sessions) {
       }
       const {caller, error} = await verifiedCaller(exec)
       if (!caller) return { state: 'not_sent', error }
+      if (file) {
+        const body = await readBodyFile(ctx.get('fs'), caller, file, exec)
+        if (body.error) return { state: 'not_sent', error: body.error }
+        text = body.text
+      }
+      if (!text.trim() || Buffer.byteLength(text) > MAX_BODY) {
+        return { state: 'not_sent', error: '正文须非空且不超过 64 KiB' }
+      }
+      const queue = args.waitIdle === 0 && delivery === undefined
       const identity = localIdentity(root)
-      if (waitIdle === 0 && options === undefined) {
+      if (waitIdle === 0 && delivery !== 'wait' && options === undefined) {
         const targetSession = localTarget(to, identity)
         const endpoint = targetSession === null ? null : bridgeEndpoint(config)
         if (endpoint !== null) {
@@ -333,7 +357,7 @@ function registerSendTool(ctx, root, config, sessions) {
             messageId,
             sessionId: targetSession,
             text: letter,
-            mode: 'steer',
+            mode: queue ? 'queue' : 'steer',
           })
           if (data?.state === 'uncertain') {
             return { state: 'uncertain', stage: 'relay', message_id: messageId }
@@ -351,16 +375,15 @@ function registerSendTool(ctx, root, config, sessions) {
           }
         }
       }
-      // Only forward a wait the caller actually asked for. Passing a default 0
-      // would turn every send into an explicit queue request, which peers that
-      // predate that wire choice reject instead of treating as "do not wait".
+      // Only an explicit zero without a delivery choice requests queueing.
       const device = to.replace(/^(?:chat:\/\/|new:)/, '').split('/', 1)[0]
       if ((device === '本机' || device === 'this' || identity?.names.has(device)) && !centerRunning(root)) {
         const started = await ensureCenter()
         if (started.state !== 'running') return { state: 'not_sent', error: started.error }
       }
-      return sendThroughPackage(root, caller.sessionId, {
-        to, text, waitIdle: args?.waitIdle, create_options: options, reuse: args.reuse,
+      return runPackage(root, caller.sessionId, ['--stdin', '--debug'], {
+        signal: exec.signal, timeout: 900000,
+        request: { to, text, delivery, queue, wait_idle: waitIdle, create_options: options, reuse: args.reuse },
       })
     },
   }
@@ -368,14 +391,59 @@ function registerSendTool(ctx, root, config, sessions) {
     name: 'a2a_start',
     description: '用本机既有协作包启动入口启动协作后台并核对状态。',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
-    output: {
-      schema: { type: 'object', additionalProperties: true },
-      render(_args, value) { return [{ type: 'text', text: JSON.stringify(value) }] },
-    },
+    output,
     timeoutMs: 60000,
     async execute(_args, exec) {
       const {caller, error} = await verifiedCaller(exec)
       return caller ? ensureCenter() : { state: 'not_ready', error }
+    },
+  }
+  const list = {
+    name: 'a2a_list',
+    description: '列出发现的设备与各设备上的协作软件。目标设备或软件不明确时使用。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output, timeoutMs: 120000,
+    async execute(_args, exec) {
+      const {caller, error} = await verifiedCaller(exec)
+      return caller ? runPackage(root, caller.sessionId, ['--list'], { signal: exec.signal })
+        : { state: 'not_sent', error }
+    },
+  }
+  const status = {
+    name: 'a2a_status',
+    description: '按消息编号查询本原聊天经协作包发出的消息回执。',
+    parameters: {
+      type: 'object', additionalProperties: false, required: ['messageId'],
+      properties: { messageId: { type: 'string', description: 'a2a_send 回执里的 message_id。' } },
+    },
+    output, timeoutMs: 120000,
+    async execute(args, exec) {
+      const messageId = typeof args?.messageId === 'string' ? args.messageId.trim() : ''
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(messageId)) {
+        return { state: 'not_sent', error: 'messageId 格式不受支持' }
+      }
+      const {caller, error} = await verifiedCaller(exec)
+      return caller ? runPackage(root, caller.sessionId, ['--status', '--message-id', messageId],
+        { signal: exec.signal }) : { state: 'not_sent', error }
+    },
+  }
+  const check = {
+    name: 'a2a_check',
+    description: '检查本机协作包依赖。可指定要检查的本机软件。',
+    parameters: {
+      type: 'object', additionalProperties: false,
+      properties: { software: { type: 'string', description: '软件名，可省略。' } },
+    },
+    output, timeoutMs: 180000,
+    async execute(args, exec) {
+      const software = typeof args?.software === 'string' ? args.software.trim() : ''
+      if (software && !/^[a-z][a-z0-9_-]{0,31}$/.test(software)) {
+        return { state: 'not_sent', error: 'software 名称格式不受支持' }
+      }
+      const {caller, error} = await verifiedCaller(exec)
+      const flags = software ? ['--check', '--software', software] : ['--check']
+      return caller ? runPackage(root, caller.sessionId, flags, { signal: exec.signal, timeout: 180000 })
+        : { state: 'not_sent', error }
     },
   }
   ctx.inject.call(ctx, ['tools'], (injected) => {
@@ -384,7 +452,7 @@ function registerSendTool(ctx, root, config, sessions) {
       console.warn('[ai-collaboration-bridge] tools service unavailable; send tool not registered')
       return
     }
-    for (const entry of [definition, center]) {
+    for (const entry of [definition, center, list, status, check]) {
       try {
         ctx.effect(() => tools.register(entry))
       } catch (error) {
@@ -634,7 +702,7 @@ export function apply(ctx, rawConfig) {
   }
   inject.call(ctx, {
     required: ['webServer', 'sessionController'],
-    optional: ['workspaceRegistry', 'permissionPresets', 'llm'],
+    optional: ['workspaceRegistry', 'permissionPresets', 'llm', 'fs'],
   }, (injected) => {
     const webServer = injected.get('webServer')
     const sessions = injected.get('sessionController')
@@ -643,7 +711,7 @@ export function apply(ctx, rawConfig) {
       console.error('[ai-collaboration-bridge] required Host services unavailable')
       return
     }
-    registerSendTool(injected, root, config, sessions)
+    registerTools(injected, root, config, sessions)
     const origin = (() => {
       try {
         return webServer.getOrigin()

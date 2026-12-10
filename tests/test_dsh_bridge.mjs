@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -77,7 +79,7 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
       },
       async resolveAgent() { return { agent } },
       async prompt(packet) { calls.push(['prompt', packet.mode, session.permission]); return { accepted: true } },
-      async list() { return { items: [{ sessionId: id }, { sessionId: targetId }] } },
+      async list() { return { items: [{ sessionId: id, cwd: path.join(root, 'workspace') }, { sessionId: targetId }] } },
       async state() { return { running: true } },
     },
     skills: { register() {} },
@@ -98,7 +100,31 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
     })
     return { status, value }
   }
-  return { request, calls, sendTool: tools.get('a2a_send'), startTool: tools.get('a2a_start') }
+  return { request, calls, root, services, tools, sendTool: tools.get('a2a_send'), startTool: tools.get('a2a_start') }
+}
+
+function stubPackage(t, root, respond) {
+  const python = path.join(root, '.a2a-env', 'Scripts', 'python.exe')
+  fs.mkdirSync(path.dirname(python), { recursive: true })
+  fs.writeFileSync(python, '')
+  const calls = []
+  const childProcess = createRequire(import.meta.url)('node:child_process')
+  const hook = t.mock.method(childProcess, 'execFile', (binary, argv, options, callback) => {
+    assert.equal(binary, python)
+    const child = new EventEmitter()
+    child.stdin = new PassThrough()
+    let input = ''
+    child.stdin.on('data', chunk => { input += chunk })
+    child.stdin.on('end', () => {
+      calls.push({ flags: argv.slice(4), sessionId: options.env.DSH_SESSION_ID, input })
+      callback(null, respond(calls.at(-1)), '')
+    })
+    queueMicrotask(() => child.emit('spawn'))
+    return child
+  })
+  syncBuiltinESMExports()
+  t.after(() => { hook.mock.restore(); syncBuiltinESMExports() })
+  return calls
 }
 
 test('checks DSH grouping and native read-only mode before the first message', async t => {
@@ -167,6 +193,8 @@ test('the DSH send tool uses the host spelling of its owner and a single source 
   assert.equal(packets[0].sessionId, targetId)
   assert.equal(packets[0].text, `来源　dsh\n来源对话　chat://fixture-pc/dsh/${id}\n\n原始正文`)
   assert.equal(packets[0].mode, 'steer')
+  await sendTool.execute({ to: '本机/dsh/' + targetId, text: '排队', waitIdle: 0 }, { agent: { id } })
+  assert.equal(packets[1].mode, 'queue')
 })
 
 test('the DSH send tool distinguishes an identified child from an unverified chat', async t => {
@@ -205,4 +233,74 @@ test('the DSH tool accepts one consistent workspace selection and checks reuse o
   assert.match(missing.error, /需要提供 workspace/)
   assert.equal(conflicting.state, 'not_sent')
   assert.match(conflicting.error, /工作区选项不一致/)
+})
+
+test('DSH discovery, diagnostics and receipts use the shared command and verified source', async t => {
+  const { root, tools, sendTool } = await fixture(t)
+  const calls = stubPackage(t, root, () => '{"state":"ready"}')
+  const caller = { agent: { id: id.slice('session-'.length) } }
+  const unknown = await tools.get('a2a_list').execute({}, { agent: { id: 'missing' } })
+  assert.equal(unknown.state, 'not_sent')
+  assert.equal(calls.length, 0)
+
+  assert.equal((await tools.get('a2a_list').execute({}, caller)).state, 'ready')
+  assert.equal((await tools.get('a2a_check').execute({ software: 'workbuddy' }, caller)).state, 'ready')
+  assert.equal((await tools.get('a2a_status').execute({ messageId: 'one-message' }, caller)).state, 'ready')
+  await sendTool.execute({ to: 'new:other/dsh', text: '建聊', workspace: '分区',
+    model: 'test-model', permission: 'read-only' }, caller)
+  await sendTool.execute({ to: 'chat://other/dsh/original', text: '续聊', delivery: 'wait', waitIdle: 30 }, caller)
+  assert.deepEqual(calls.map(call => call.flags), [
+    ['--list'], ['--check', '--software', 'workbuddy'], ['--status', '--message-id', 'one-message'],
+    ['--stdin', '--debug'], ['--stdin', '--debug'],
+  ])
+  assert.ok(calls.every(call => call.sessionId === id))
+  const creation = JSON.parse(calls[3].input)
+  assert.equal(creation.text, '建聊')
+  assert.deepEqual(creation.create_options, { workspace: '分区', model: 'test-model', permission: 'read-only' })
+  const followUp = JSON.parse(calls[4].input)
+  assert.equal(followUp.delivery, 'wait')
+  assert.equal(followUp.wait_idle, 30)
+  assert.equal(followUp.queue, false)
+})
+
+test('DSH file sending reads through native workspace access before sending once', async t => {
+  const { root, services, sendTool } = await fixture(t)
+  const cwd = path.join(root, 'workspace')
+  const reads = []
+  services.fs = {
+    resolve(name, options) {
+      if (name === 'external-link.txt') return path.join(root, 'private.txt')
+      return path.resolve(options.cwd ?? cwd, name)
+    },
+    contains(parent, child) { return child.startsWith(parent + path.sep) },
+    stat() { return { type: 'file' } },
+    readBytes(target, _signal, limit) {
+      reads.push(target)
+      assert.equal(limit, 65536 + 3)
+      if (path.basename(target) === 'large.txt') throw Object.assign(new Error(), { code: 'FS_TOO_LARGE' })
+      return Buffer.from('\ufeff较长的正文\r\n下一行\r\n', 'utf8')
+    },
+  }
+  const calls = stubPackage(t, root, () => '{"state":"accepted"}')
+  const caller = { agent: { id } }
+  const to = 'chat://other/dsh/original'
+  const outside = await sendTool.execute({ to, file: 'external-link.txt' }, caller)
+  assert.match(outside.error, /工作区内/)
+  assert.deepEqual(reads, [])
+  const oversize = await sendTool.execute({ to, file: 'large.txt' }, caller)
+  assert.match(oversize.error, /超过 64 KiB/)
+  assert.equal(calls.length, 0)
+  const result = await sendTool.execute({ to, file: 'body.txt' }, caller)
+  assert.equal(result.state, 'accepted')
+  assert.equal(calls.length, 1)
+  assert.deepEqual(reads, [path.join(cwd, 'large.txt'), path.join(cwd, 'body.txt')])
+  assert.equal(JSON.parse(calls[0].input).text, '较长的正文\r\n下一行\r\n')
+})
+
+test('DSH does not report a launched send as unsent when its receipt is missing', async t => {
+  const { root, sendTool } = await fixture(t)
+  const calls = stubPackage(t, root, () => '')
+  const result = await sendTool.execute({ to: 'chat://other/dsh/original', text: '检查回执' }, { agent: { id } })
+  assert.equal(result.state, 'uncertain')
+  assert.equal(calls.length, 1)
 })
