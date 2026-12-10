@@ -28,6 +28,10 @@ class BridgeSourceTests(unittest.TestCase):
         self.assertIn("会话命令行受限时直接调用 `a2a_send`", skill)
         self.assertIn("a2a_send", skill)
 
+    def test_background_start_uses_the_normal_execution_policy(self):
+        self.assertIn("'-File', script, '-Mode', 'Start'", self.source)
+        self.assertNotIn("-ExecutionPolicy", self.source)
+
 
 if __name__ == "__main__":
     unittest.main()

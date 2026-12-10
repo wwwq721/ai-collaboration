@@ -7,10 +7,11 @@
  * source of truth for sessions, titles, queueing and idempotency.
  */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'ai-collaboration-dsh-bridge'
@@ -57,9 +58,8 @@ function registerSkill(ctx, root) {
   if (content === null) return
   const definition = {
     name: SKILL_NAME,
-    description: '用本机协作包给另一台设备或另一个软件的原聊天发信，并判读回执。',
-    whenToUse: '要联系别的电脑或别的软件里的 AI（Codex、WorkBuddy、Minis、DSH），'
-      + '或收到以【A2A 来信】开头的消息需要回信时。',
+    description: '通过本机协作包与其他 AI 的原聊天发信、收信和交流。',
+    whenToUse: '要联系其他 AI，或收到注明来源软件和来源对话的协作来信时。按正文决定是否回信。',
     source: 'runtime',
     invocation: { modelInvocable: true, userInvocable: true },
     content,
@@ -141,7 +141,8 @@ function sendThroughPackage(root, sessionId, request) {
       resolve({ state: 'not_sent', error: detail ?? ('send.py 退出码 ' + code) })
     })
     child.stdin.on('error', () => {})
-    child.stdin.end(JSON.stringify({ to: request.to, text: request.text, create_options: request.create_options }))
+    child.stdin.end(JSON.stringify({ to: request.to, text: request.text,
+      create_options: request.create_options, reuse: request.reuse }))
   })
 }
 
@@ -155,6 +156,24 @@ function centerRunning(root) {
   } catch {
     return false
   }
+}
+
+async function startCenter(root) {
+  const script = path.join(root, 'a2a.ps1')
+  const systemRoot = process.env.SystemRoot
+  if (process.platform !== 'win32' || !systemRoot || !fs.existsSync(script)) {
+    return { state: 'unavailable', error: '没有可用的 Windows 协作后台启动入口' }
+  }
+  const shell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  try {
+    const {stdout} = await promisify(execFile)(shell, ['-NoProfile', '-NonInteractive', '-File', script, '-Mode', 'Start'],
+      { cwd: root, windowsHide: true, timeout: 45000, maxBuffer: 65536 })
+    const result = JSON.parse(stdout.trim().split('\n').pop())
+    if (result?.state === 'running') return { state: 'running' }
+  } catch {
+    // The normal launcher owns execution policy, the service instance and its state file.
+  }
+  return { state: 'not_ready', error: '协作后台启动未获确认，请核对系统提示与后台状态' }
 }
 
 function bridgeEndpoint(config) {
@@ -216,6 +235,21 @@ function registerSendTool(ctx, root, config, sessions) {
     console.warn('[ai-collaboration-bridge] package root unknown; send tool not registered')
     return
   }
+  let startup
+  function ensureCenter() {
+    startup ??= startCenter(root).finally(() => { startup = undefined })
+    return startup
+  }
+  async function verifiedCaller(exec) {
+    const agent = exec?.agent
+    const sessionId = agent?.session?.id ?? agent?.id
+    const subagent = 'DSH 子代理会话不是原聊天，未发送'
+    if (agent?.session?.header?.origin === 'subagent') return { error: subagent }
+    if (typeof sessionId !== 'string' || !sessionId) return { error: 'DSH 工具调用未提供发件聊天' }
+    const caller = await findSession(sessions, sessionId).catch(() => null)
+    if (!caller) return { error: '未在 DSH 原生目录核验发件聊天' }
+    return isOrdinaryRoot(caller) ? { caller } : { error: subagent }
+  }
   const definition = {
     name: 'a2a_send',
     description: '通过本机 ai-collaboration 协作包，给另一台设备或另一个软件的原聊天发一条消息，'
@@ -244,6 +278,8 @@ function registerSendTool(ctx, root, config, sessions) {
           },
           additionalProperties: false,
         },
+        workspace: { type: 'string', description: '仅用于 new:，与 create_options.workspace 含义相同。' },
+        reuse: { type: 'boolean', description: '配合 workspace 复用本机 WorkBuddy 已有分区的原聊天。' },
       },
       required: ['to', 'text'],
       additionalProperties: false,
@@ -269,19 +305,24 @@ function registerSendTool(ctx, root, config, sessions) {
         }
         waitIdle = args.waitIdle
       }
-      // The tool receives its actual owner from the Host, including child agents.
-      const agent = exec?.agent
-      const sessionId = agent?.session?.id ?? agent?.id
-      const subagent = { state: 'not_sent', error: 'DSH 子代理会话不是原聊天，未发送' }
-      if (agent?.session?.header?.origin === 'subagent') return subagent
-      if (typeof sessionId !== 'string' || !sessionId) {
-        return { state: 'not_sent', error: 'DSH 工具调用未提供发件聊天' }
+      if (args.workspace !== undefined && (typeof args.workspace !== 'string' || !args.workspace.trim())) {
+        return { state: 'not_sent', error: '需要有效的工作区名称' }
       }
-      const caller = await findSession(sessions, sessionId).catch(() => null)
-      if (!caller) return { state: 'not_sent', error: '未在 DSH 原生目录核验发件聊天' }
-      if (!isOrdinaryRoot(caller)) return subagent
-      if (waitIdle === 0 && args.create_options === undefined) {
-        const identity = localIdentity(root)
+      if (args.workspace !== undefined && args.create_options?.workspace !== undefined &&
+        args.workspace !== args.create_options.workspace) {
+        return { state: 'not_sent', error: '两处工作区选项不一致' }
+      }
+      const options = args.workspace === undefined ? args.create_options : { ...args.create_options, workspace: args.workspace }
+      if ((options !== undefined || args.reuse === true) && !to.startsWith('new:')) {
+        return { state: 'not_sent', error: '工作区、模型与复用选项须配合 new: 使用' }
+      }
+      if (args.reuse === true && !options?.workspace) {
+        return { state: 'not_sent', error: '复用已有聊天需要提供 workspace' }
+      }
+      const {caller, error} = await verifiedCaller(exec)
+      if (!caller) return { state: 'not_sent', error }
+      const identity = localIdentity(root)
+      if (waitIdle === 0 && options === undefined) {
         const targetSession = localTarget(to, identity)
         const endpoint = targetSession === null ? null : bridgeEndpoint(config)
         if (endpoint !== null) {
@@ -313,16 +354,28 @@ function registerSendTool(ctx, root, config, sessions) {
       // Only forward a wait the caller actually asked for. Passing a default 0
       // would turn every send into an explicit queue request, which peers that
       // predate that wire choice reject instead of treating as "do not wait".
-      const result = await sendThroughPackage(root, caller.sessionId, {
-        to, text, waitIdle: args?.waitIdle, create_options: args.create_options,
-      })
-      if (result && result.state === 'not_sent' && !centerRunning(root)) {
-        return {
-          ...result,
-          hint: '协作包后台没有运行，先执行 a2a.ps1 -Mode Start 再发。',
-        }
+      const device = to.replace(/^(?:chat:\/\/|new:)/, '').split('/', 1)[0]
+      if ((device === '本机' || device === 'this' || identity?.names.has(device)) && !centerRunning(root)) {
+        const started = await ensureCenter()
+        if (started.state !== 'running') return { state: 'not_sent', error: started.error }
       }
-      return result
+      return sendThroughPackage(root, caller.sessionId, {
+        to, text, waitIdle: args?.waitIdle, create_options: options, reuse: args.reuse,
+      })
+    },
+  }
+  const center = {
+    name: 'a2a_start',
+    description: '用本机既有协作包启动入口启动协作后台并核对状态。',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(_args, value) { return [{ type: 'text', text: JSON.stringify(value) }] },
+    },
+    timeoutMs: 60000,
+    async execute(_args, exec) {
+      const {caller, error} = await verifiedCaller(exec)
+      return caller ? ensureCenter() : { state: 'not_ready', error }
     },
   }
   ctx.inject.call(ctx, ['tools'], (injected) => {
@@ -331,10 +384,12 @@ function registerSendTool(ctx, root, config, sessions) {
       console.warn('[ai-collaboration-bridge] tools service unavailable; send tool not registered')
       return
     }
-    try {
-      ctx.effect(() => tools.register(definition))
-    } catch (error) {
-      console.warn('[ai-collaboration-bridge] send tool not registered:', error?.code ?? 'error')
+    for (const entry of [definition, center]) {
+      try {
+        ctx.effect(() => tools.register(entry))
+      } catch (error) {
+        console.warn('[ai-collaboration-bridge] tool not registered:', entry.name, error?.code ?? 'error')
+      }
     }
   })
 }

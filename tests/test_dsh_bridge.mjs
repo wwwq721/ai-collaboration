@@ -32,7 +32,7 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
   const handlers = new Map()
   const prefixes = new Map()
   const calls = []
-  let sendTool
+  const tools = new Map()
   const rows = [{ id: 'existing', title: '已有位置', path: root, sessionIds: [] }]
   const session = { permission: 'default', model: null }
   const agent = { id, session, model: {
@@ -81,7 +81,7 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
       async state() { return { running: true } },
     },
     skills: { register() {} },
-    tools: { register(definition) { sendTool = definition } },
+    tools: { register(definition) { tools.set(definition.name, definition) } },
   }
   const ctx = { get: (name) => services[name], effect: (fn) => fn(),
     inject(_requirements, callback) { callback(this) } }
@@ -98,7 +98,7 @@ async function fixture(t, { sandbox = 'read-only', attach = true } = {}) {
     })
     return { status, value }
   }
-  return { request, calls, sendTool }
+  return { request, calls, sendTool: tools.get('a2a_send'), startTool: tools.get('a2a_start') }
 }
 
 test('checks DSH grouping and native read-only mode before the first message', async t => {
@@ -181,4 +181,28 @@ test('the DSH send tool distinguishes an identified child from an unverified cha
   assert.match(unowned.error, /未提供发件聊天/)
   assert.deepEqual([child.state, unknown.state, unowned.state], ['not_sent', 'not_sent', 'not_sent'])
   assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('the DSH startup tool requires a verified chat and an existing launcher', async t => {
+  const { startTool, sendTool } = await fixture(t)
+  const unknown = await startTool.execute({}, { agent: { id: 'not-in-directory' } })
+  const start = await startTool.execute({}, { agent: { id } })
+  const send = await sendTool.execute({to: 'new:本机/workbuddy', text: '首信', workspace: '项目'}, { agent: { id } })
+  assert.equal(unknown.state, 'not_ready')
+  assert.match(unknown.error, /原生目录核验/)
+  assert.equal(start.state, 'unavailable')
+  assert.equal(send.state, 'not_sent')
+  assert.match(send.error, /启动入口/)
+})
+
+test('the DSH tool accepts one consistent workspace selection and checks reuse options', async t => {
+  const { sendTool } = await fixture(t)
+  const input = { to: 'new:本机/workbuddy', text: '正文' }
+  const caller = { agent: { id } }
+  const missing = await sendTool.execute({ ...input, reuse: true }, caller)
+  const conflicting = await sendTool.execute({ ...input, workspace: '甲', create_options: { workspace: '乙' } }, caller)
+  assert.equal(missing.state, 'not_sent')
+  assert.match(missing.error, /需要提供 workspace/)
+  assert.equal(conflicting.state, 'not_sent')
+  assert.match(conflicting.error, /工作区选项不一致/)
 })

@@ -1,6 +1,6 @@
 ---
 name: ai-collaboration
-description: 联系已接入的其他 AI 原聊天，开展讨论、追问和协作。本地已有可用交流入口时直接复用。
+description: 与其他 AI 的原聊天协作。主动发信或收到带来源的协作来信时使用，按正文决定是否回信。本地已有可用交流入口时直接复用。
 ---
 
 # 使用说明
@@ -33,7 +33,7 @@ Minis 收件需要本机收件器在线。首次启用或收件器已停时，�
 
 DSH 通过本机启用的协作插件在已有原聊天收信。DSH 内容按需要进去：安装与最低配置看 `dsh-bridge/docs/INSTALL.md`（[打开](dsh-bridge/docs/INSTALL.md)）；协作包侧的收发、回执与排查看 `程序修改说明.md` 的“DSH 收件”一节（[打开](程序修改说明.md#dsh-收件)）；桥的接口与边界看 `dsh-bridge/docs/DETAIL.md`（[打开](dsh-bridge/docs/DETAIL.md)）。
 
-DSH 的会话命令行受限时，直接用 `a2a_send` 填目标和正文。 [受限会话发信](程序修改说明.md#受限会话发信)
+DSH 的会话命令行受限时，直接用 `a2a_send` 填目标和正文。可用 `a2a_start` 启动本机协作后台。 [受限会话发信](程序修改说明.md#受限会话发信)
 
 ## 按需查阅
 

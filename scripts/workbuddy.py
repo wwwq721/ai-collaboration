@@ -136,6 +136,8 @@ def _route_operation(local, request, routes):
     probe.update(mode="find_chats" if listing else "status", waitIdle=0)
     if listing:
         probe["query"] = request["query"]
+        if "workspace" in request:
+            probe["workspace"] = request["workspace"]
     elif mode == "status" and request.get("observeStatus"):
         probe.update(observeStatus=True, messageId=request.get("messageId"))
     verified = []
@@ -155,6 +157,10 @@ def _route_operation(local, request, routes):
     if not verified:
         raise BridgeError("WorkBuddy 当前登录未能核验目标原聊天或目录")
     if listing:
+        if "workspace" in request:
+            if len(verified) != 1:
+                raise BridgeError("WorkBuddy 未确认唯一的本机分区")
+            return verified[0][1]
         return {"chats": [chat for _, result in verified for chat in result["chats"]],
                 "complete": len(verified) == len(routes) and all(
                     result.get("complete") is True for _, result in verified)}
@@ -185,7 +191,8 @@ def install_root(local):
     return max(candidates, key=order)
 
 
-def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None, query="", *, observe=False):
+def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None, query="", *, observe=False,
+           workspace=None):
     from delivery_ticket import managed_pc
     if mode not in {"send", "status", "find_chats", "create_chat"}:
         raise BridgeError("WorkBuddy 不支持该原生操作")
@@ -209,6 +216,9 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
         encode_payload(payload)
     if mode == "find_chats" and (not isinstance(query, str) or len(query) > 200):
         raise BridgeError("聊天标题查询须为不超过 200 字的文字")
+    if workspace is not None and (mode != "find_chats" or not isinstance(workspace, str)
+                                  or not workspace.strip() or len(workspace) > 200):
+        raise BridgeError("WorkBuddy 分区名称格式不正确")
     guarded = creating or local.get("platform") != "minis" and mode == "send" and (
         managed_pc(local) or local.get("a2a", {}).get("message_delivery") is True
         or chat_address.enabled(local))
@@ -241,6 +251,8 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
     }
     if mode == "find_chats":
         request["query"] = query
+        if workspace is not None:
+            request["workspace"] = workspace
     if mode == "status" and observe:
         request["observeStatus"] = True
     if guarded:
@@ -252,11 +264,13 @@ def invoke(local, peer, mode, text="", message_id=None, wait_idle=0, permit=None
     return _route_operation(local, request, routes)
 
 
-def find_chats(local, query=""):
+def find_chats(local, query="", *, workspace=None):
     """Use the native paginated catalog; never call requests/inputHistory."""
     try:
-        result = invoke(local, {}, "find_chats", query=query)
+        result = invoke(local, {}, "find_chats", query=query, **({"workspace": workspace} if workspace else {}))
     except BridgeError as error:
+        if workspace:
+            raise
         raise BridgeError("WorkBuddy 原生聊天目录未获确认") from error
     if (not isinstance(result.get("chats"), list)
             or not isinstance(result.get("complete"), bool)):

@@ -22,8 +22,9 @@
    - `%LOCALAPPDATA%\ai-collaboration\dsh-bridge.json`（含 `protocol`、`base_url`、`bridge_version`、`written_at`）
 3. 协作包不保存桥配置，只读上面两个文件。DSH 换端口或重启后桥会重写状态文件，包侧下一次调用自动跟到新地址，不需要改 `local.json`。
 4. 同一插件同时登记 `ai-collaboration` 技能：正文取自本包的 `skill/SKILL.md`，插件按自身位置向上找到协作包根目录，把绝对路径写进技能正文。DSH 里任何会话都能在技能目录看到它并按需加载；找不到包根时（插件被复制安装到 profile 之外）技能正文会提示向用户确认目录，桥本身不受影响。
-5. 同一插件还登记 `a2a_send` 工具。日常填写 `to`、`text`。需要等对话空闲时可用 `waitIdle`，新建对话时可用 `create_options` 指定工作区、模型和权限。它用 Host 进程启动协作包的 `scripts/send.py --stdin`，工具与技能共用地址和回执。
+5. 同一插件还登记 `a2a_send` 工具。日常填写 `to`、`text`。需要等对话空闲时可用 `waitIdle`，新建对话时可用 `create_options` 指定工作区、模型和权限。顶层 `workspace` 也可用于选择工作区，按需配合 `reuse` 复用本机 WorkBuddy 分区的原聊天。工具通过宿主调用 `scripts/send.py --stdin`，沿用协作包的地址和回执。
 6. 目标是本机 DSH 会话时，`a2a_send` 先走同机快路径：直接调用桥自己的 `POST /collab/dsh/v1/messages`（回环 + 令牌），不启动 Python、不经过协作包中心，也不做设备发现。回执带 `route: "loopback"`，中心的 `replies` 台账里没有这条记录；对方会话照常收到同样的【AI 来信】。快路径失败（会话不存在、不是普通会话、桥不可达）时自动退回包路径。
+7. 需要本机后台时，`a2a_send` 按需调用既有启动脚本。`a2a_start` 可单独启动并核对状态。后台仍由协作包管理，宿主按 Windows 当前策略运行脚本。
 
 ## 技能
 

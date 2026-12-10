@@ -155,6 +155,12 @@ const sdk = {request:async(channel,cmd)=>{
   if(cmd.type==='wb:models:list') {
     return {payload:{success:true,result:{items:[{id:'fictional-model',available:true}]}}};
   }
+  if(cmd.type==='wb:conversations:list') {
+    return {payload:{success:true,result:{items:[
+      {id:'elsewhere',title:'别处',transport:'local'},
+      {id:'existing-chat',title:'已有对话',transport:'local'},
+    ],hasMore:false}}};
+  }
   if(cmd.type==='wb:conversations:create') {
     created=cmd.args[0];
     if(OUTCOME==='lost_create') throw new Error('fictional lost create reply');
@@ -171,6 +177,11 @@ const sdk = {request:async(channel,cmd)=>{
     return {payload:{success:true}};
   }
   if(cmd.type==='wb:conversations:get') {
+    if(OUTCOME==='reuse') {
+      const id=cmd.args[0];
+      return {payload:{success:true,result:{info:{id,transport:'local',
+        space:{spaceId:id==='existing-chat'?workspace.id:'another-space',cwd:spaceFolder}}}}};
+    }
     const info=created ? {id:created.conversationId,state:'idle',transport:'local',tags:created.tags} : undefined;
     if(info && chosenModel && OUTCOME!=='model_not_exposed') {
       info.desiredConfig={model:OUTCOME==='model_changed'?'unrequested-default':chosenModel};
@@ -287,6 +298,16 @@ const lib_exports = {handshake:async()=>({sdk})};
         ])
         self.assertEqual(events[3]["args"], [{"name": "Fictional new workspace"}])
         self.assertEqual(events[4]["args"][0]["spaceId"], "new-fictional-space")
+
+    def test_workspace_lookup_checks_original_membership_without_creating_or_sending(self):
+        self.input.update(mode="find_chats", query="", workspace="Fictional workspace")
+        self.input.pop("permit")
+        event, events = self.run_native(outcome="reuse")
+        self.assertEqual(event["result"], {"chats": [{"id": "existing-chat", "title": "已有对话"}], "complete": True})
+        self.assertEqual([item["type"] for item in events], [
+            "wb:spaces:list", "wb:conversations:list", "wb:conversations:get", "wb:conversations:get",
+        ])
+        self.assertTrue(events[1]["args"][0]["workspacePath"].endswith("fictional-workspace"))
 
     def test_unconfirmed_workspace_never_sends_the_first_prompt(self):
         for workspace, outcome, state in (("missing", "direct", "not_sent"),

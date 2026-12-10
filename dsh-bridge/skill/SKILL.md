@@ -13,3 +13,5 @@
 会话命令行受限时直接调用 `a2a_send`，日常只填 `to` 和 `text`。新建聊天时按需填写 `create_options` 中的位置、模型或权限。
 
 发件身份由 DSH 核验，工具只接受原聊天。身份核验失败时先确认当前聊天能否在 DSH 原生目录找到。
+
+本机后台停了可用 `a2a_start`。需要复用本机 WorkBuddy 已有分区时，使用 `new:本机/workbuddy` 并加 `workspace` 和 `reuse: true`。

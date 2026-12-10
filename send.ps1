@@ -7,6 +7,7 @@
     [switch]$DebugReceipt,
     [ValidateSet('insert','wait')][string]$Delivery,
     [string]$Workspace,
+    [switch]$Reuse,
     [string]$Permission,
     [string]$Model,
     [string]$MessageId
@@ -22,6 +23,7 @@ try {
     if ($PSBoundParameters.ContainsKey('Delivery')) { $request.delivery = $Delivery.ToLowerInvariant() }
     $newChat = @{}
     if ($PSBoundParameters.ContainsKey('Workspace')) { $newChat.workspace = $Workspace }
+    if ($Reuse) { $request.reuse = $true }
     if ($PSBoundParameters.ContainsKey('Permission')) { $newChat.permission = $Permission }
     if ($PSBoundParameters.ContainsKey('Model')) { $newChat.model = $Model }
     if ($newChat.Count) { $request.create_options = $newChat }

@@ -28,6 +28,11 @@ function workspacePath(value) {
   return process.platform === "win32" ? location.toLowerCase() : location;
 }
 
+function inWorkspace(info, workspace) {
+  return info?.space?.spaceId === workspace.id &&
+    workspacePath(info.space.cwd) === workspacePath(workspace.createFolderPath);
+}
+
 function nativeWireText(text) {
   try {
     const payload = JSON.parse(text);
@@ -151,6 +156,23 @@ async function main() {
       }
       return body.result;
     }
+    async function localSpaces() {
+      const result = await request("wb:spaces:list", [{}]);
+      if (!Array.isArray(result?.items) || result.partial === true || result.hasMore === true || result.nextCursor) {
+        throw new Error("WorkBuddy 未能读取本机完整分区目录");
+      }
+      return result.items.filter(space => space?.transport === "local" &&
+        typeof space.id === "string" && space.id && space.id !== "-1");
+    }
+    function selectSpace(spaces, wanted) {
+      const folder = workspacePath(wanted);
+      const matches = spaces.filter(space => space.id === wanted || space.name === wanted ||
+        (folder !== null && workspacePath(space.createFolderPath) === folder));
+      if (matches.length !== 1 || workspacePath(matches[0].createFolderPath) === null) {
+        throw new Error("WorkBuddy 未确认唯一可用的本机分区");
+      }
+      return matches[0];
+    }
     if (input.mode === "find_chats") {
       if (typeof input.query !== "string" || input.query.length > 200) {
         throw new Error("聊天标题查询无效");
@@ -161,9 +183,12 @@ async function main() {
       const chats = [];
       const seen = new Set();
       const size = 100;
+      const workspace = input.workspace === undefined ? undefined : selectSpace(await localSpaces(), input.workspace);
       for (let page = 1; ; page++) {
-        const result = await request("wb:conversations:list", [{page, size}]);
+        const filters = workspace ? {workspacePath: workspace.createFolderPath} : {};
+        const result = await request("wb:conversations:list", [{page, size, ...filters}]);
         if (!result || !Array.isArray(result.items)) throw new Error("聊天目录格式不受支持");
+        if (workspace && result.partial === true) return {chats, complete: false};
         let added = 0;
         for (const info of result.items) {
           if (!info || (info.transport !== undefined && info.transport !== "local")) continue;
@@ -173,6 +198,12 @@ async function main() {
           added++;
           const title = typeof info.title === "string" ? info.title : "";
           if (title.toLocaleLowerCase().includes(input.query.toLocaleLowerCase())) {
+            if (workspace) {
+              const snapshot = await request("wb:conversations:get", [info.id]);
+              const verified = snapshot?.info;
+              if (verified?.id !== info.id || verified.transport !== "local" || !inWorkspace(verified, workspace)) continue;
+              return {chats: [{id: info.id, title}], complete: true};
+            }
             chats.push({id: info.id, title});
           }
         }
@@ -210,12 +241,7 @@ async function main() {
         if (typeof requestedWorkspace !== "string" || !requestedWorkspace) {
           throw new Error("后台未确认分区名称");
         }
-        const spaces = await request("wb:spaces:list", [{}]);
-        if (!Array.isArray(spaces?.items) || spaces.partial === true || spaces.hasMore === true || spaces.nextCursor) {
-          throw new Error("WorkBuddy 未能读取本机完整分区目录，未新建");
-        }
-        existingSpaces = spaces.items.filter(space => space?.transport === "local" &&
-          typeof space.id === "string" && space.id && space.id !== "-1");
+        existingSpaces = await localSpaces();
         if (requestedWorkspace.startsWith("new:")) {
           newWorkspaceName = requestedWorkspace.slice(4);
           if (!newWorkspaceName || newWorkspaceName !== newWorkspaceName.trim() ||
@@ -227,12 +253,7 @@ async function main() {
             throw new Error("WorkBuddy 已有同名分区，未新建");
           }
         } else {
-          const matches = existingSpaces.filter(space =>
-            space.id === requestedWorkspace || space.name === requestedWorkspace);
-          if (matches.length !== 1 || workspacePath(matches[0].createFolderPath) === null) {
-            throw new Error("WorkBuddy 未确认唯一可用的本机分区，未新建");
-          }
-          workspace = matches[0];
+          workspace = selectSpace(existingSpaces, requestedWorkspace);
         }
       }
       if (model !== undefined) {
@@ -285,8 +306,7 @@ async function main() {
         throw new Error("返回的聊天编号不匹配，未发信");
       }
       if (creating) checkCreated(snapshot);
-      if (workspace && (snapshot.info.space?.spaceId !== workspace.id ||
-          workspacePath(snapshot.info.space?.cwd) !== workspacePath(workspace.createFolderPath))) {
+      if (workspace && !inWorkspace(snapshot.info, workspace)) {
         throw new Error("WorkBuddy 未确认新聊天位于指定分区");
       }
       if (input.managed && input.mode !== "status" && !promptReady(snapshot.info.state) && !input.waitIdle) {
