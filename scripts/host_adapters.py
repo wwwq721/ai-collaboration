@@ -32,6 +32,12 @@ ROOT = Path(__file__).resolve().parent.parent
 _MESSAGE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 _CONTEXT_NAMES = {"codex": "CODEX_THREAD_ID", "workbuddy": "CODEBUDDY_SESSION_ID",
                   "minis": "MINIS_CHAT_SESSION_ID"}
+# What each software accepts when a new chat is made. Every key here has to be
+# expressible from the sending side, otherwise the option exists but nobody can
+# ask for it; tests/test_bridge_surface.py checks that against the tool surface.
+CREATION_OPTIONS = {"codex": {"workspace": "project", "model": True},
+                    "minis": {"workspace": "group", "model": True},
+                    "workbuddy": {"workspace": "project", "model": True}}
 
 
 @dataclass(frozen=True)
@@ -114,8 +120,7 @@ class NativeAdapter:
         busy = {"codex": "wait_or_steer", "workbuddy": "wait_or_native_queue",
                 "minis": "native_follow_up_queue_or_reject"}
         minis_receiver = self.software == "minis" and self.local.get("platform") == "minis"
-        creation = {"codex": {"workspace": "project", "model": True},
-                    "minis": {"workspace": "group", "model": True}, "workbuddy": {"workspace": "project", "model": True}}
+        creation = CREATION_OPTIONS
         return {"software": self.software, "available": None,
                 "target_original_chat": True, "idle_wake": True,
                 "busy_policy": busy[self.software], "status_supported": True,

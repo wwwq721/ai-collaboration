@@ -1,0 +1,20 @@
+{
+  "_": "发送命令的参数与工具参数的对应关系。新增参数必须在这里交代归属，否则 tests/test_bridge_surface.py 会失败。",
+  "tools": {
+    "a2a_send": {
+      "cli": ["--stdin", "--file", "--wait-idle", "--queue", "--delivery", "--workspace", "--reuse",
+              "--model", "--permission"],
+      "params": ["to", "text", "file", "waitIdle", "delivery", "workspace", "reuse", "model",
+                 "permission"]
+    },
+    "a2a_list": { "cli": ["--list"], "params": [] },
+    "a2a_status": { "cli": ["--status", "--message-id"], "params": ["messageId"] },
+    "a2a_check": { "cli": ["--check", "--software"], "params": ["software"] },
+    "a2a_start": { "cli": [], "params": [] }
+  },
+  "excluded": {
+    "--as": "发件身份只能是实际原聊天，工具不得改写",
+    "--attach-codex": "本机桌面的一次性动作，不属于会话能力",
+    "--debug": "调试输出，工具不单独透传"
+  }
+}
